@@ -22,6 +22,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
+#include "render_probe.h"
+#include "stereo_renderer.h"
+#include "gamepad_input.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -247,13 +250,32 @@ using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9*, UINT, D3DDEVTYPE
 ResetFn g_reset = nullptr;
 PresentFn g_present = nullptr;
 CreateDeviceFn g_create = nullptr;
+using PerspectiveFovFn = D3DMATRIX*(WINAPI*)(D3DMATRIX*, float, float, float, float);
+using PerspectiveOffCenterFn = D3DMATRIX*(WINAPI*)(D3DMATRIX*, float, float, float, float, float, float);
+PerspectiveFovFn g_perspective_fov = nullptr;
+PerspectiveOffCenterFn g_perspective_off_center = nullptr;
+D3DMATRIX* WINAPI HookPerspectiveFov(D3DMATRIX* matrix, float fov, float aspect, float near_z, float far_z) {
+  D3DMATRIX* result = g_perspective_fov(matrix, fov, aspect, near_z, far_z);
+  if (result) sgprobe::Projection("perspective_fov_lh", *result);
+  if (result) sgstereo::Projection(*result);
+  return result;
+}
+D3DMATRIX* WINAPI HookPerspectiveOffCenter(D3DMATRIX* matrix, float left, float right, float bottom,
+                                           float top, float near_z, float far_z) {
+  D3DMATRIX* result = g_perspective_off_center(matrix, left, right, bottom, top, near_z, far_z);
+  if (result) sgprobe::Projection("perspective_off_center_lh", *result);
+  if (result) sgstereo::Projection(*result);
+  return result;
+}
 
 HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p) {
+  sgstereo::BeforeReset(dev);
   LogParams("Reset (game)", p);
   Adjust(p, nullptr);
   LogParams("Reset (used)", p);
   const HRESULT hr = g_reset(dev, p);
   Log("Reset -> %08lx\n", hr);
+  if (SUCCEEDED(hr)) sgstereo::Install(dev, &Log);
   return hr;
 }
 
@@ -282,6 +304,8 @@ void Cap() {
 }
 
 HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND w, const RGNDATA* rgn) {
+  sgstereo::Present(dev);
+  sgprobe::Present();
   static LARGE_INTEGER freq, t0;
   static int frames = 0;
   if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&t0); }
@@ -300,12 +324,25 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* dev, const RECT* src, co
 
 HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                            D3DPRESENT_PARAMETERS* p, IDirect3DDevice9** out) {
+  if (sgstereo::OpenXRRequested()) {
+    g_vsync = 0;
+    if (g_max_fps <= 0) g_max_fps = 60;
+  }
   LogParams("CreateDevice (game)", p);
   Adjust(p, focus);
   LogParams("CreateDevice (used)", p);
   const HRESULT hr = g_create(d3d, adapter, type, focus, flags, p, out);
   Log("CreateDevice -> %08lx\n", hr);
   if (SUCCEEDED(hr) && out && *out) {
+    sgstereo::Install(*out, &Log);
+    sgprobe::Install(*out, &Log);
+    if (sgprobe::Enabled() || sgstereo::Enabled()) {
+      HookImport("d3dx9_40.dll", "D3DXMatrixPerspectiveFovLH", reinterpret_cast<void*>(&HookPerspectiveFov),
+                 reinterpret_cast<void**>(&g_perspective_fov));
+      HookImport("d3dx9_40.dll", "D3DXMatrixPerspectiveOffCenterLH",
+                 reinterpret_cast<void*>(&HookPerspectiveOffCenter),
+                 reinterpret_cast<void**>(&g_perspective_off_center));
+    }
     PatchVtbl(*out, 16, reinterpret_cast<void*>(&HookReset), reinterpret_cast<void**>(&g_reset));
     PatchVtbl(*out, 17, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&g_present));
   }
@@ -322,11 +359,13 @@ using SetPropFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, const void*);
 using GetStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, void*);
 using GetDataFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, void*, DWORD*, DWORD);
 using SetFmtFn = HRESULT(STDMETHODCALLTYPE*)(void*, const void*);
+using DeviceCallFn = HRESULT(STDMETHODCALLTYPE*)(void*);
 CreateDevFn g_di_create = nullptr;
 SetPropFn g_di_setprop = nullptr;
 GetStateFn g_di_getstate = nullptr;
 GetDataFn g_di_getdata = nullptr;
 SetFmtFn g_di_setfmt = nullptr;
+DeviceCallFn g_di_acquire = nullptr, g_di_poll = nullptr;
 
 const GUID kSysKeyboard = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 const GUID kSysMouse = {0x6F1D2B60, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
@@ -354,7 +393,8 @@ HRESULT STDMETHODCALLTYPE HookSetFmt(void* dev, const void* fmt) {
 }
 
 HRESULT STDMETHODCALLTYPE HookGetState(void* dev, DWORD size, void* data) {
-  const HRESULT hr = g_di_getstate(dev, size, data);
+  HRESULT hr = g_di_getstate(dev, size, data);
+  if (dev == g_joy && sgstereo::MergeGamepad(size, data, SUCCEEDED(hr))) hr = S_OK;
   if (g_input_log && dev != g_joy && SUCCEEDED(hr) && size >= 12) {   // mouse (shares the vtable): log any movement / button
     const auto* l = static_cast<const LONG*>(data);
     const BYTE* b = static_cast<const BYTE*>(data) + 12;
@@ -383,6 +423,13 @@ HRESULT STDMETHODCALLTYPE HookGetState(void* dev, DWORD size, void* data) {
   }
   return hr;
 }
+HRESULT ReadOrXR(void* dev, DeviceCallFn original) {
+  const auto result = original(dev);
+  sgstereo::GamepadState state;
+  return FAILED(result) && dev == g_joy && sgstereo::ReadGamepad(state) ? S_OK : result;
+}
+HRESULT STDMETHODCALLTYPE HookAcquire(void* dev) { return ReadOrXR(dev, g_di_acquire); }
+HRESULT STDMETHODCALLTYPE HookPoll(void* dev) { return ReadOrXR(dev, g_di_poll); }
 
 HRESULT STDMETHODCALLTYPE HookGetData(void* dev, DWORD objsize, void* data, DWORD* count, DWORD flags) {
   const DWORD want = count ? *count : 0;
@@ -405,9 +452,11 @@ HRESULT STDMETHODCALLTYPE HookCreateDev(void* di, REFGUID guid, void** out, void
   if (SUCCEEDED(hr) && out && *out && !kb && !mouse && !g_joy) {   // the first joystick only (one saved original)
     g_joy = *out;
     PatchVtbl(*out, 6, reinterpret_cast<void*>(&HookSetProp), reinterpret_cast<void**>(&g_di_setprop));
+    PatchVtbl(*out, 7, reinterpret_cast<void*>(&HookAcquire), reinterpret_cast<void**>(&g_di_acquire));
     PatchVtbl(*out, 9, reinterpret_cast<void*>(&HookGetState), reinterpret_cast<void**>(&g_di_getstate));
     PatchVtbl(*out, 10, reinterpret_cast<void*>(&HookGetData), reinterpret_cast<void**>(&g_di_getdata));
     PatchVtbl(*out, 11, reinterpret_cast<void*>(&HookSetFmt), reinterpret_cast<void**>(&g_di_setfmt));
+    PatchVtbl(*out, 25, reinterpret_cast<void*>(&HookPoll), reinterpret_cast<void**>(&g_di_poll));
   }
   return hr;
 }
@@ -418,8 +467,10 @@ DI8CreateFn g_di8_create = nullptr;
 HRESULT WINAPI HookDirectInput8Create(HINSTANCE inst, DWORD ver, REFIID iid, void** out, void* outer) {
   const HRESULT hr = g_di8_create(inst, ver, iid, out, outer);
   Log("DirectInput8Create(%lx) -> %08lx\n", ver, hr);
-  if (SUCCEEDED(hr) && out && *out)
+  if (SUCCEEDED(hr) && out && *out && !g_di_create) {
     PatchVtbl(*out, 3, reinterpret_cast<void*>(&HookCreateDev), reinterpret_cast<void**>(&g_di_create));
+    if (sgstereo::OpenXRRequested()) sgstereo::InstallVirtualGamepad(*out, iid, &Log);
+  }
   return hr;
 }
 
