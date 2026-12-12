@@ -8,6 +8,8 @@
 #include <string>
 
 #include "settings.h"
+#include "crt_menu.h"
+#include "gpu_shaders.h"
 
 #define LOG(...) SDL_Log(__VA_ARGS__)
 
@@ -15,11 +17,17 @@ namespace crt {
 namespace {
 
 #include "shaders/crt.dxil.h"
+#include "shaders/crt.spirv.h"
 #include "shaders/glow.dxil.h"
+#include "shaders/glow.spirv.h"
 #include "shaders/psy_trail.dxil.h"
+#include "shaders/psy_trail.spirv.h"
 #include "shaders/psy_mix.dxil.h"
+#include "shaders/psy_mix.spirv.h"
 #include "shaders/scar.dxil.h"
+#include "shaders/scar.spirv.h"
 #include "shaders/m7.dxil.h"
+#include "shaders/m7.spirv.h"
 
 // The shader's cbuffer (six float4s, see crt.frag.hlsl).
 struct Params {
@@ -72,6 +80,8 @@ SDL_GPUShader* g_trail_shader = nullptr;
 SDL_GPUShader* g_mix_shader = nullptr;
 SDL_GPURenderState* g_trail_state = nullptr;
 SDL_GPURenderState* g_mix_state = nullptr;
+SDL_Texture* g_feed = nullptr;                    // DrawPicture's feed at 1280 x 800 (made on first use)
+SDL_GPURenderState* g_feed_state = nullptr;       // psy_trail reading g_feed in place of g_cur
 
 SDL_Texture* GlowTexture(SDL_Renderer* r, int w, int h) {
   SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA64_FLOAT, SDL_TEXTUREACCESS_TARGET, w, h);
@@ -84,6 +94,8 @@ void FreePsy() {
   for (SDL_Texture** t : {&g_cur, &g_trail[0], &g_trail[1], &g_out})
     if (*t) SDL_DestroyTexture(*t), *t = nullptr;
   if (g_trail_state) SDL_DestroyGPURenderState(g_trail_state), g_trail_state = nullptr;
+  if (g_feed_state) SDL_DestroyGPURenderState(g_feed_state), g_feed_state = nullptr;
+  if (g_feed) SDL_DestroyTexture(g_feed), g_feed = nullptr;
   if (g_mix_state) SDL_DestroyGPURenderState(g_mix_state), g_mix_state = nullptr;
   if (g_trail_shader) SDL_ReleaseGPUShader(g_device, g_trail_shader), g_trail_shader = nullptr;
   if (g_mix_shader) SDL_ReleaseGPUShader(g_device, g_mix_shader), g_mix_shader = nullptr;
@@ -109,11 +121,7 @@ bool MakeGlow(SDL_Renderer* r) {
   g_sampler = SDL_CreateGPUSampler(g_device, &si);
   if (!g_sampler) return false;
   SDL_GPUShaderCreateInfo info{};
-  info.code = k_glow_dxil;
-  info.code_size = sizeof(k_glow_dxil);
-  info.entrypoint = "main";
-  info.format = SDL_GPU_SHADERFORMAT_DXIL;
-  info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+  if (!gpushader::Fill(g_device, GPU_SHADER(glow), info)) return false;
   info.num_samplers = 1;
   if (!(g_lin_shader = SDL_CreateGPUShader(g_device, &info))) return false;
   SDL_GPURenderStateCreateInfo state{};
@@ -128,13 +136,9 @@ SDL_GPUTexture* GpuTexture(SDL_Texture* t) {
 }
 
 // A fragment shader taking the drawn texture + g_cur (and uniforms), as a render state.
-SDL_GPURenderState* PsyState(SDL_Renderer* r, const unsigned char* code, size_t size, SDL_GPUShader** shader) {
+SDL_GPURenderState* PsyState(SDL_Renderer* r, const gpushader::Code& code, SDL_GPUShader** shader) {
   SDL_GPUShaderCreateInfo info{};
-  info.code = code;
-  info.code_size = size;
-  info.entrypoint = "main";
-  info.format = SDL_GPU_SHADERFORMAT_DXIL;
-  info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+  if (!gpushader::Fill(g_device, code, info)) return nullptr;
   info.num_samplers = 2;
   info.num_uniform_buffers = 1;
   if (!(*shader = SDL_CreateGPUShader(g_device, &info))) return nullptr;
@@ -151,8 +155,8 @@ bool MakePsy(SDL_Renderer* r) {
   SDL_SetTextureBlendMode(g_cur, SDL_BLENDMODE_NONE);
   for (SDL_Texture** t : {&g_trail[0], &g_trail[1], &g_out})
     if (!(*t = GlowTexture(r, kPsyW, kPsyH))) return false;
-  g_trail_state = PsyState(r, k_psy_trail_dxil, sizeof(k_psy_trail_dxil), &g_trail_shader);
-  g_mix_state = PsyState(r, k_psy_mix_dxil, sizeof(k_psy_mix_dxil), &g_mix_shader);
+  g_trail_state = PsyState(r, GPU_SHADER(psy_trail), &g_trail_shader);
+  g_mix_state = PsyState(r, GPU_SHADER(psy_mix), &g_mix_shader);
   return g_trail_state && g_mix_state;
 }
 
@@ -207,7 +211,7 @@ void BuildGlow(SDL_Renderer* r, SDL_Texture* picture) {
 }
 
 // CRT++: the picture through the trails and the bleed into g_out (see Psy).
-void RunPsy(SDL_Renderer* r, SDL_Texture* picture) {
+void RunPsy(SDL_Renderer* r, SDL_Texture* picture, SDL_Texture* feed) {
   const uint64_t now = SDL_GetTicksNS();
   const float dt = g_psy_last ? std::clamp(float(double(now - g_psy_last) / 1e9), 0.0f, 0.1f) : 0.02f;
   g_psy_last = now;
@@ -232,6 +236,33 @@ void RunPsy(SDL_Renderer* r, SDL_Texture* picture) {
   Blit(r, picture);
   SDL_SetTextureScaleMode(picture, scale);
   SDL_SetTextureBlendMode(picture, blend);
+  // the trails' own feed, if given (a render state reading g_feed, made the first time)
+  SDL_GPURenderState* trail_state = g_trail_state;
+  if (feed) {
+    if (!g_feed && (g_feed = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, kPsyW, kPsyH)))
+      SDL_SetTextureBlendMode(g_feed, SDL_BLENDMODE_NONE);
+    if (g_feed && !g_feed_state) {
+      SDL_GPUTextureSamplerBinding bind{GpuTexture(g_feed), g_sampler};
+      SDL_GPURenderStateCreateInfo state{};
+      state.fragment_shader = g_trail_shader;
+      state.num_sampler_bindings = 1;
+      state.sampler_bindings = &bind;
+      g_feed_state = SDL_CreateGPURenderState(r, &state);
+    }
+    if (g_feed_state) {
+      SDL_ScaleMode fs = SDL_SCALEMODE_LINEAR;
+      SDL_BlendMode fb = SDL_BLENDMODE_NONE;
+      SDL_GetTextureScaleMode(feed, &fs);
+      SDL_GetTextureBlendMode(feed, &fb);
+      SDL_SetTextureScaleMode(feed, SDL_SCALEMODE_LINEAR);
+      SDL_SetTextureBlendMode(feed, SDL_BLENDMODE_NONE);
+      target(g_feed);
+      Blit(r, feed);
+      SDL_SetTextureScaleMode(feed, fs);
+      SDL_SetTextureBlendMode(feed, fb);
+      trail_state = g_feed_state;
+    }
+  }
 
   const Psy& p = g_psy;
   struct {
@@ -267,8 +298,8 @@ void RunPsy(SDL_Renderer* r, SDL_Texture* picture) {
   SDL_Texture* prev = g_trail[g_trail_at];
   g_trail_at ^= 1;
   target(g_trail[g_trail_at]);
-  SDL_SetGPURenderStateFragmentUniforms(g_trail_state, 0, &tu, sizeof(tu));
-  SDL_SetGPURenderState(r, g_trail_state);
+  SDL_SetGPURenderStateFragmentUniforms(trail_state, 0, &tu, sizeof(tu));
+  SDL_SetGPURenderState(r, trail_state);
   Blit(r, prev);
   SDL_SetGPURenderState(r, nullptr);
 
@@ -285,17 +316,9 @@ void RunPsy(SDL_Renderer* r, SDL_Texture* picture) {
 }  // namespace
 
 SDL_Renderer* CreateRenderer(SDL_Window* window) {
-  SDL_PropertiesID props = SDL_CreateProperties();
-  SDL_SetPointerProperty(props, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window);
-  const char* name = SDL_getenv("T2K_RENDERER");  // tests: another renderer (direct3d11, ...)
-  SDL_SetStringProperty(props, SDL_PROP_RENDERER_CREATE_NAME_STRING, name ? name : "gpu");
-  SDL_SetBooleanProperty(props, SDL_PROP_RENDERER_CREATE_GPU_SHADERS_DXIL_BOOLEAN, true);
-  SDL_Renderer* r = SDL_CreateRendererWithProperties(props);
-  SDL_DestroyProperties(props);
-  if (!r) {
-    LOG("crt: no GPU renderer (%s), using the default one", SDL_GetError());
-    r = SDL_CreateRenderer(window, nullptr);
-  }
+  std::string failures;   // T2K_RENDERER: tests, another renderer (direct3d11, ...)
+  SDL_Renderer* r = gpushader::CreateRenderer(window, SDL_getenv("T2K_RENDERER"), failures);
+  if (!failures.empty()) LOG("crt: GPU renderer: %s", failures.c_str());
   if (r) LOG("renderer %s", SDL_GetRendererName(r));
   return r;
 }
@@ -303,16 +326,13 @@ SDL_Renderer* CreateRenderer(SDL_Window* window) {
 bool Init(SDL_Renderer* renderer) {
   g_device = SDL_GetGPURendererDevice(renderer);
   if (!g_device) return false;
-  if (!(SDL_GetGPUShaderFormats(g_device) & SDL_GPU_SHADERFORMAT_DXIL)) {
-    LOG("crt: the GPU device takes no DXIL");
+  if (!gpushader::Usable(g_device)) {
+    LOG("crt: the GPU device takes neither DXIL nor SPIR-V");
     return false;
   }
+  LOG("crt: GPU driver %s", SDL_GetGPUDeviceDriver(g_device));
   SDL_GPUShaderCreateInfo info{};
-  info.code = k_crt_dxil;
-  info.code_size = sizeof(k_crt_dxil);
-  info.entrypoint = "main";
-  info.format = SDL_GPU_SHADERFORMAT_DXIL;
-  info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+  if (!gpushader::Fill(g_device, GPU_SHADER(crt), info)) return false;
   info.num_samplers = 1 + (kLevels - 1);
   info.num_uniform_buffers = 1;
   g_shader = SDL_CreateGPUShader(g_device, &info);
@@ -354,23 +374,16 @@ bool Init(SDL_Renderer* renderer) {
                                  : "in 8 bits");
   {
     SDL_GPUShaderCreateInfo si{};
-    si.code = k_scar_dxil;
-    si.code_size = sizeof(k_scar_dxil);
-    si.entrypoint = "main";
-    si.format = SDL_GPU_SHADERFORMAT_DXIL;
-    si.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
     si.num_samplers = 1;
     si.num_uniform_buffers = 1;
-    if ((g_scar_shader = SDL_CreateGPUShader(g_device, &si))) {
+    if (gpushader::Fill(g_device, GPU_SHADER(scar), si) && (g_scar_shader = SDL_CreateGPUShader(g_device, &si))) {
       SDL_GPURenderStateCreateInfo st{};
       st.fragment_shader = g_scar_shader;
       g_scar_state = SDL_CreateGPURenderState(renderer, &st);
     }
     if (!g_scar_state) LOG("scar shader: %s", SDL_GetError());
-    si.code = k_m7_dxil;
-    si.code_size = sizeof(k_m7_dxil);
     si.num_uniform_buffers = 0;
-    if ((g_m7_shader = SDL_CreateGPUShader(g_device, &si))) {
+    if (gpushader::Fill(g_device, GPU_SHADER(m7), si) && (g_m7_shader = SDL_CreateGPUShader(g_device, &si))) {
       SDL_GPURenderStateCreateInfo st{};
       st.fragment_shader = g_m7_shader;
       g_m7_state = SDL_CreateGPURenderState(renderer, &st);
@@ -425,9 +438,10 @@ void SetModeDefault(int def, int max_mode) {
 int Mode() { return !g_state ? 0 : g_mode == 2 && !g_mix_state ? 1 : g_mode; }
 
 // Defaults: the owner's tuning on the ST (crt.cpp defaults version 4; CRT++ version 1, the shared values).
-void LoadSettings() {
-  auto get = [](const char* key, double def) { return float(settings::Num(key, def)); };
-  g_mode = std::clamp(int(settings::Num("crt", g_mode_default)), 0, g_mode_max);
+void LoadSettings() { LoadSettings("crt", g_mode_default); }
+void LoadSettings(const char* mode_key, int def) {
+  auto get = [](const char* key, double def) { return float(settings::Num(key, crt_menu::Default(key, def))); };
+  g_mode = std::clamp(int(settings::Num(mode_key, def)), 0, g_mode_max);
   Params& p = g_params;
   p.beam[0] = get("crt_scanlines", 0.45);
   p.beam[1] = get("crt_beam_min", 0.35);
@@ -459,7 +473,8 @@ void LoadSettings() {
   q.keep = get("crt_psy_keep", 1);
 }
 
-void DrawPicture(SDL_Renderer* renderer, SDL_Texture* texture, const SDL_FRect& view, float src_w, float src_h) {
+void DrawPicture(SDL_Renderer* renderer, SDL_Texture* texture, const SDL_FRect& view, float src_w, float src_h,
+                 SDL_Texture* feed) {
   if (!Mode()) {
     SDL_RenderTexture(renderer, texture, nullptr, &view);
     return;
@@ -477,7 +492,7 @@ void DrawPicture(SDL_Renderer* renderer, SDL_Texture* texture, const SDL_FRect& 
   if (psy) {
     // the trails and the bleed into g_out, which the CRT draws as a supersampled picture of the ST's size
     if (src_w <= 0 || src_h <= 0) src_w = tw, src_h = th;
-    RunPsy(renderer, texture);
+    RunPsy(renderer, texture, feed);
     texture = g_out, tw = kPsyW, th = kPsyH;
   }
   Params& p0 = g_params;

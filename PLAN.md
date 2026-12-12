@@ -4,6 +4,270 @@ Goal: play the original Tempest 2000 (Jaguar, Llamasoft 1994) on PC with sharp h
 frame rate, good pad and mouse controls, and quality-of-life features. Same approach as Llamasoft on the ST: the
 original code runs unchanged in an emulator, and we add hooks around it.
 
+## Native T2K: our look inside Frogacuda's Enhanced pipeline (plan 2026-12-08)
+Owner: keep our Remaster look as much as possible, but built the elegant way (after Frogacuda's comments on the
+bridge in commit 86f0d8a: "build something similar in the new engine"). The bridge stays until this matches it.
+
+HOW HIS ENHANCED RENDERER BUILDS A PICTURE (read 2026-12-08):
+- The game still draws every Jaguar framebuffer exactly (the cartridge picture). Enhanced runs ALONGSIDE it: while
+  a GPU program's C++ runs, GameMemory::photons points at a PhotonField for the target page (NativeBuffers::select,
+  gpu_storage.cpp submit_gpu_draw), and the C++ pushes resolution-free primitives into it as well:
+  - stars: starfield (render_starfield) and particles (particle_renderer.cpp; weight = size) -> Photon {x, y, CRY, weight}
+  - web.beams: vector lines - web rails, wireframe enemies, ox segments (vector_transform.cpp) -> WebBeam {two points
+    with shade, chroma, weight}
+  - web.triangles: web panels (web_panels from web.lanes), solid enemies / claw / shapes (polygon_renderer.cpp:
+    render_colour_triangle, the horse solids; their rotation is re-sampled at picture time) -> WebTriangle
+  - specials drawn straight to the page: draw_blade (the heated claw blade), draw_shot (enemy shot sprite),
+    ground_plane (bonus ground), text_surface (hi-res text)
+- TriangleGpu::draw_page (app/triangle_gpu.h, Direct3D 11) draws a field into the page's hi-res target: stars as
+  additive glow quads, then the triangles (opaque, MSAA), then the beams as additive glow quads (two-lobe profile,
+  beam_intensity). One target per framebuffer page (+ "sides" for the wide margins).
+- The scanout (scan_gpu -> scan_pages) builds the picture per original pixel: a hi-res cell where the page is
+  "detailed", else the cartridge's pixel. Melts / title / menus: FeedbackShader (feedback_pass.h; FeedbackGpu =
+  bicubic) over a history of published pictures.
+- 120 Hz: service_presentation redraws the world from a copy of the scene (scene_) at each display deadline, with
+  motion sampled for that moment (advance_world_picture, ElapsedMotion) - not a blend between 60 Hz frames.
+- So his "layers" are the primitive kinds of a PhotonField, not separate render targets yet; they meet in one page.
+
+OUR LOOK, ITEM BY ITEM, AND WHERE IT FITS:
+- filled web with depth gradient + line width        -> web.triangles (panels) + web.beams, our style
+- stars / particles (size, soft dots)                -> stars (kind: star vs particle)
+- solids                                             -> web.triangles (kind: enemy / claw)
+- bolts (glow + hot core)                            -> beams (kind: bolt; world_drawing draw_superzapper_bolts)
+- enemy shot halos / size                            -> draw_shot (kind: enemy shot)
+- power-up ring glow + minimum brightness             -> draw_pickup's rings (xcamel 6 / 7; to check which list)
+- spawn dots size                                    -> particles (kind: spawn)
+- sprites (rex: 1UP, pixel explosions)               -> the sprite (expansion) path (to check)
+- melts (our ScarMap + crt::DrawScar melt)            -> a FeedbackShader implementation (his interface)
+- HUD at the corners on wide screens                 -> his wide viewport (side_margin) or our corners: choose
+- CRT (whole picture)                                -> per layer as Frogacuda suggests (trails on stars / web,
+                                                        softer pixels on enemies, scanlines over the top)
+What PhotonField lacks for our look: WHAT a primitive is (power-up vs enemy, bolt vs web). The pushing C++ knows.
+
+OWNER (2026-12-08): go ahead without asking Frogacuda each step, but nothing may break his work; our back end on
+SDL GPU (D3D12 / Vulkan), never D3D11 (his Enhanced keeps its D3D11 as is).
+SAFETY CHECK after any change in src/t2k_runtime/game: python -I tools/t2kn_pictures_check.py (~5 min): his game
+as received (2dfa1d7) vs ours, every picture's hash, Original and his Enhanced (CPU) - must be identical.
+
+PLAN (each step leaves every Graphics choice working):
+1. DONE 2026-12-08: DrawRole (web_picture.h) on Photon / WebBeam / WebTriangle; GameMemory::RoleScope set by
+   the world's layers (starfield, web, bolts) and the draw_vex / solids tables (role_for_draw_vex / role_for_solid);
+   submit_gpu_draw stamps a job's new primitives (one place; his push sites unchanged). Measured (t2kn_pictures
+   roles): in play every primitive has a role - starfield / web beams + panels / enemy / enemy_shot / claw /
+   power_up / spawn / particle. Not yet tagged: bonus-round and title starfields (title_screen, bonus_course),
+   text, the expansion sprites. Pictures check: 18000 + 18000 identical.
+2. Our back end - DONE 2026-12-08 (owner: SDL GPU, D3D12 / Vulkan; his D3D11 stays as it is). src/t2kn_gpu.{h,cpp}:
+   his TriangleRasterizer on the SDL_Renderer: pages = render targets (pooled), his photon glow (shader t2kn_glow:
+   his atlas profile computed), his cell-by-cell scanout (t2kn_scan: the map as ARGB texels, 3 pages + 6 side
+   pages bound per render state), text flattened into the page (his RasterText = the dancing purple text / yak:
+   a render to texture, Frogacuda). Style separate from drawing: Style::frogacuda (his look; vs his D3D11 Enhanced:
+   mean 0.3/255 on lit pixels, 0.2% differ > 8 = edge antialiasing) and Style::remaster (ours by role: soft-cone
+   stars, web panels, feathered lines at remaster_line_width, solids, bullets fattened + one halo a bullet,
+   lightning glow + whitened core, particle discs with soft rims, power-up floor + halos; the fine-tune settings
+   come in as a Look). Opt-in: setting t2k_remaster_engine=1 under Graphics Remaster (T2KN_ENGINE_STYLE=frogacuda:
+   his look on it). Same states vs the bridge: play, bullets, death zoom, warp, title all match closely. Not
+   drawn by it yet (his CPU fallbacks): draw_blade (heated claw), draw_shot, ground_plane (bonus); no melt
+   FeedbackShader yet. CPU 50 s attract 1080p: bridge 6.6 s, new 15.0 s (11.0 at 60 Hz cap), his D3D11 17.9 s -
+   the rest is his pipeline's own work (300 page clones / s ...; T2KN_GPU_STATS=1 counts). Not seen yet: power-
+   ups, superzapper lightning, bonus rounds (scripted play doesn't reach them).
+3. Layers - first layer DONE 2026-12-08: the LIGHT layer. Each page has a second texture; the light-giving kinds
+   (stars, web / wireframe lines, bullet halos, lightning, particles, power-up halos, sprite dots, his batched text)
+   are drawn into it too; the scan's second pass (t2kn_scan opts.x = 1: no cartridge pixels, no CPU blocks) makes
+   a light picture; crt::DrawPicture(..., feed) grows the CRT++ trails from it (crt.cpp g_feed / g_feed_state).
+   Menu: "CRT++ trails from" Lights (default) / Whole picture (t2k_trail_layers). Lights: the HUD, score and text
+   stay sharp in play (Whole smears the score blue). Trade-off: the credits' yak / Q ring is plain framebuffer
+   pixels in his engine (his text layer is never used there: begin_text 0 - T2KN_GPU_STATS), so with Lights it
+   no longer glows. Cost: +1.2 s CPU / 50 s. The bridge is now hidden: t2k_remaster_engine = 0 (default 1 = new).
+   Next layer ideas (Frogacuda): softer / downsampled enemies, glow only on the light layer (crt glow pass).
+4. Window extras - 2026-12-08: HUD corners need nothing: his object scanout anchors the HUD bitmap's pieces to the
+   screen edges in the wide viewport (hud_anchors), so the new engine shows the score / lives at the corners with
+   the web and stars full width. Feedback: the new engine is his FeedbackShader too (t2kn_feedback = his compute
+   shader as a fragment shader; store_page + paint_logo on the GPU), so the title's history runs at page
+   resolution, 120 Hz, no read-backs (was his 60 Hz CPU fallback); matches his D3D11 Enhanced by eye. His engine
+   sends only the title routines (0x803f04, 0x806052, 0x806086) through it: the failfade melt, Game Over and the
+   in-play scars are his CPU code at the Jaguar's resolution = the original's blocky smear that t2k.exe's melt noise
+   imitated, so our melt was NOT added (tried; routing the failfade through his pass would change his Enhanced).
+   The bridge-only menu items (Smooth motion, Native screen effects, Pixel art) show only with
+   t2k_remaster_engine = 0. CPU 50 s attract 1080p: 18.8 s (his D3D11 17.9 s; the title's 120 Hz previews copy
+   the game state each - his design). Still to compare by hand: bonus rounds, power-ups, superzapper, two players.
+5. Remove the bridge: gpu_capture, CallerScope, draw_vex / draw_solid / draw_caller, scan_skip, the source_location
+   parameter, before_scan / after_scan, t2kn_remaster.cpp, t2kn_view.cpp.
+Gains: true per-picture motion at 120 Hz (no blend lag), no ROM addresses, nothing decoded back from GPU numbers.
+6. His Enhanced on our back end - DONE 2026-12-08 (owner: "could we update his to D3D12 and Vulkan like ours?
+   ... his won't work for the linux system"). All three Graphics choices now start on SDL's GPU renderer
+   (Direct3D 12 / Vulkan), so switching between them is instant (no restart). Enhanced = the new engine in his
+   style; his Direct3D 11 renderer is untouched and stays as a hidden choice (t2k_enhanced_d3d11 = 1, picked at
+   start with Enhanced). His four specials ported as fragment shaders, line for line: t2kn_blade (draw_blade: the
+   claw is a heated blade), t2kn_ground (ground_plane: bonus rounds), t2kn_menu (menu_warp: the game-type menu's
+   wave, his compute shader) + draw_shot (his shot sprite + halo as a texture). His 4x multisampled triangles =
+   drawn at twice the page's size, then halved (the rows they touch only). Checked against his D3D11 at 1280x720
+   (his window comes out 1278 wide: compare with a 1-px shift): the owner's power-up state 0.07/255 mean, 0.03% of
+   lit pixels off by > 32 (was 0.3/255 before the supersampling); scripted play 0.05; the menu warp 0.10 / 0%;
+   Vulkan 0.08. CPU 50 s attract 1080p: 19.1 s (his D3D11 17.8 s). NOT SEEN on screen yet: draw_shot (only some
+   enemies' shots: source 0x83f400) and ground_plane (bonus rounds) - the scripted runs reach neither; the call
+   counters (T2KN_GPU_STATS=1: blades / shots / grounds / menus) say when they run. Test states: tests	2kn_state.cpp
+   with T2KN_STATE_WRITE=<dir> keeps its states (at3 = the game-type menu, at25 / 40 / 60 = play).
+   CRT: Remaster's alone (owner 2026-12-08: "Frog's Enhanced version should run with it off by default. Only our
+   Remastered version gets the CRT++"): Enhanced is shown plain. Then (owner, same day): Original gets CRT+ / CRT++
+   too, OFF by default - its own look setting t2k_original_crt (crt::LoadSettings(key, def), crt_menu::Add(..., key));
+   the sliders are shared with Remaster's. Each CRT section shows with its own Graphics choice only.
+   Switching mid-game (owner's report: "strange combinations"): Enhanced and Remaster are both the game's enhanced
+   pages, set up once with one look and copied forward (the web, the stars), and the window's before_scan runs for
+   the Original picture only - so a switch kept the old drawing with the new CRT choice. Now watch_graphics (each
+   picture, any Graphics) sees the change and main.cpp calls reset_graphics() after that step (ours, from the save
+   states; made public) - the pages rebuilt in the new look, as after a load; pages also gain / drop their light
+   layer with the style. Checked with T2KN_SET=S:key=value (a setting changed at S s of game time): Remaster ->
+   Enhanced, Enhanced -> Remaster and Remaster -> Original -> Remaster all equal a run started in the target mode
+   (0.00 - 0.01/255). The bridge's capture no longer runs alongside the new engine (it did in Remaster).
+
+## Native T2K: version 2 merged (2026-12-08 evening)
+
+- GPU load (measured 2026-12-08, 4K 120 Hz, 5070 Ti, owner's state): Remaster + CRT++ 47% / 76 W (old SDL GPU back end: 31%).
+  The CRT filter itself is cheap (0.77 ms GPU a frame; the CRT pass 0.70 ms). The cost is the LIGHT LAYER (t2k_trail_layers,
+  CRT++ in Remaster): 47% -> 31% without it. Each page gets a second full-size 4x MSAA page (384x280 x scale 9) that is
+  cloned with the page every frame, though it only feeds the 1280x800 trails. Next: draw it at a lower scale / no MSAA
+  (viewport scale; erase rects, text and clones follow), or ask Frogacuda. Render resolution setting added meanwhile.
+- STEAM DECK (owner, 2026-12-08 night): Remaster ~50 fps in play with CRT off (GPU ~90%, CPU ~20%), 30-40 with
+  CRT++ = GPU-bound. Measured with the new T2KN_GPU_TIMES=sync (app/gpu_timer.h: timestamps per stage, each stage
+  started on an idle GPU; plain =1 mixes in idle / vsync waits - totals = the frame period, useless; PresentMon needs
+  admin). This PC at the Deck's 1280x800 (page scale 4), owner's state (logs\gpuload, logs\gt\run.ps1), GPU ms a picture:
+  Remaster off 0.56 = page clones 0.17 (4.4 full 4x-MSAA page copies a picture) + scan 0.18 (incl. resolves) + SDL
+  present 0.12 + drawing only ~0.08; CRT++ 1.10 (light pages double the clones). The Deck ~35x this. Done:
+  (1) light pages without MSAA (they only feed the blurred trails; 23 pixels differ by > 16): CRT++ 1.10 -> 0.94;
+  (2) "Antialiasing (next start)" 4x / 2x / Off (t2k_antialias; T2KN_MSAA overrides): Off = Remaster 0.36, CRT++ 0.74,
+  0.3% of lit pixels differ (pyramid edges) - the pages are drawn above screen size, so MSAA adds little.
+  720p render resolution (scale 3) alone: 0.46.
+  DECK LOG 1 (owner, Remaster + CRT++, antialiasing Off; sync timer, ms a picture): CRT 3.0, scan 2.2, draw 2.0, page
+  copies 1.5 (x12), erases 1.2 (x10, ~100x the PC's each), present 0.7 = ~10.5. DXVK on this PC (logs\dxvk_run: the
+  release's d3d11 / dxgi beside a copy; owner allowed) times copies as 0: DXVK runs a copy when the page is next touched,
+  so on the Deck the erases carried the copies. Counted: per second ~360 prepare_page copies (nearly all then erased
+  over a band of rows), ~360 side copies in clear(), ~360 in render_sides (cleared side pages shared again by a
+  picture before drawing). Done: (3) copies skip the widest fully erased band (RasterPage::clone_without; erases in it
+  dropped), clear() copies sides without the cleared rows, a page remembers its blank band until drawn (touch() at
+  every drawing entry point; layer pages use the top page's extent - their own bottom is never counted: first try
+  kept stale light). Erases ~8 -> ~1.5 a picture; pictures = the previous build (exact; CRT++ within its noise).
+  (4) CRT pass for the supersampled picture: rows pre-pass (each line's two vertical taps averaged once) + halo
+  pre-pass (the five levels summed at 640 x 400), crt.hlsl CRT_PREPASS / CRT_ROWS_PASS / CRT_HALO_PASS; CRT+ picture
+  max 2/255 off (T2KN_CRT_SLOW=1 = the old pass); CRT stage 0.19 -> 0.14 here.
+  DECK LOG 2 (after 3 + 4): copies 0.6, erases 0.2, CRT 2.75, scan 2.1, draw 1.8, present 0.7 = ~8.4.
+  Done (034e476): (5) page scale rounds to nearest (desktop_window.h framebuffer_scale; Deck 3, was 4); (6) side pages
+  hold only the columns shown + 32 (NativeBuffers::side_columns; measured left 200-margin..200, right 172..172+margin;
+  Page unit / first_col / cols, viewports and erase rects shifted, scan reads each side's window start from the map's
+  meta row; T2KN_SIDE_FULL=1 old layout, T2KN_SIDE_CHECK=1 reports a column outside - slow, tests only); (7) CRT++ light
+  pages + light picture at half scale in Remaster (light_scale; T2KN_LIGHT_FULL=1 old); (8) Enhanced's layered CRT++
+  shrinks its pictures to 1280x800 first (Frogacuda's finding: CRT++ ran on the supersampled layer); page pool reuses
+  same-size textures. Picture comparison vs the old layout NOT done (owner: skip; tested on the Deck by hand).
+  DECK LOG 3 (sync timer): copies + erases 0.2, draw 0.7, scan 0.9, CRT 2.7 (main 1.9, trails 0.7), present 0.7 =
+  ~5.3. PITFALL: the sync timer slows the game itself - the owner judged "mediocre" with it on. DECK LOG 4
+  (T2KN_FRAMETIMES=1, OLED Deck 90 Hz): 7358 pictures in 42 s, 92 over 20 ms (58 in the first 10 s: "session" = the
+  game step ~15 ms; in play a few "world" 18-24 ms = particles on the CPU). Owner: "largely holds 90 in gameplay, some
+  drops but not many" - done for now. Next if wanted: a longer FRAMETIMES log on a busy level (world / particles);
+  the CRT main pass (1.9 ms on the Deck).
+  2026-12-09 DECK GAME STEP (13-15 ms 'session' on the Deck vs ~1-1.7 ms busy here): T2KN_SAMPLE=1 sampling profiler
+  (app/collection/sampler.h; T2KN_SAMPLE_FOR=S = a report every S s; display waits not counted; GPU read-back counts).
+  PC busy per picture: title ~1.7 ms (scan_gpu ~half: the layered title cells), play ~1 ms (scan_gpu, compose_jaguar_line,
+  the web's timing-only scanline loop), CRT shader compile once ~0.2 s. scan_gpu's map + masks now kept between
+  pictures (title busy -35%, pictures identical). No per-picture GPU read-backs (3 per state load). The 10-20x Deck gap
+  is NOT reproduced here (DXVK on this PC looks the same) -> run the sampler ON THE DECK: launch option
+  'T2KN_SAMPLE=1 T2KN_SAMPLE_FOR=20 %command%'; exe + pdb for that build kept in logs\deck_sample (symbolize there).
+  DECK SAMPLE 1 (logs\deck_sample\deck_sample_1.log, report.txt): 55-90% of each 20 s busy in the game step; ~71-76% of
+  it CartridgeRuntime::scan = scan_gpu ~40% + scan_jaguar_frame / compose_jaguar_line ~30-37%; memcpy 10% (two 2 MB
+  RAM snapshots a picture: scene_ / drawing_); CRT shader compile once. -> scan_gpu's table built in 3 bands of rows
+  (render_batch; per-band extras joined, indices moved): 0.84 -> 0.38 ms here (first try was SLOWER: the per-band
+  vectors shared a cache line - each band now works on its own). Pictures identical (5 screens). NOT threaded: the
+  object list walk (objects update their pointers line by line; composite can read pages back). Next Deck sample:
+  build in logs\deck_sample2.
+  DECK SAMPLE 2 (logs\deck_sample2\deck_sample_2.log): owner - title 70-80 fps (was 50-60), gameplay almost all 90
+  (60 at one burst of effects), LEVEL SELECT heavy (fans; struggles to keep 90). More time waiting for the display
+  than sample 1. Own time: compose_jaguar_line 15-18%, memcpy 11-14% (57% the RAM snapshots, 36% composite's
+  4-word insert), scan_gpu bands ~20%, GameMemory::readable 5-6% (every read). Sampler now lists the callers of the
+  top functions. -> scan_jaguar_frame in two passes: the list walk in order (0.01-0.02 ms), then the pixels on three
+  threads taking every third line (whole thirds: the blended score rows at the top made one thread do most), own
+  mixed cells joined after; composite_is_local -> a frame needing a page read-back is redrawn on one thread (never
+  seen). Scan here: title 0.96 -> 0.71 ms, play 0.44 -> 0.32. composite's insert -> push_backs. Pictures identical
+  (5 screens). Symbols: logs\deck_sample3. Not measured: the level select screen itself (no state for it).
+  DECK SAMPLE 3 (logs\deck_sample3\t2k_native_deck3.log, 19 reports, no crash): owner - "Gameplay is super solid
+  now", title 70-80 (fine, seen briefly). DECK CPU WORK DONE FOR NOW. Left if ever needed: the two 2 MB RAM snapshots
+  per picture, GameMemory::readable. Owner to remove the T2KN_SAMPLE launch option.
+  2026-12-09 DECK REPORT on the v3 merge (crashes on the third warp pyramid, a ring, a save; 3 then 4 HUD pyramids
+  after a load; slow title 50-60 fps, bonus 60 fps ~10 s, Excellent ~70): (1) CRASH = DXVK on one ClearView of ~1900
+  rects (a half-scale light page's erase skipped erase_many because unit != scale). Reproduced with the DXVK dlls in
+  logs\dxvk_run (bonus state aa4, load + save: 6 of 6 crashed, old build too = likely the 2026-12-08 Deck crash). Fix:
+  erase_many takes the areas' unit and the target's scale; ClearView in batches of 64. 0 crashes after. (2) PYRAMIDS:
+  restore_hud_pyramids looked at x 320 / 352; they sit at 320, 288, 256 (352-(2-remaining)*32) - fixed. (3) The 192-cell
+  history strip removed (title shots identical without it; title GPU back to the old build's). Bonus GPU 0.77 -> 0.60
+  ms here. (4) runlog keeps 5 old logs (the crash reports were overwritten). OPEN: the Deck's game step ('session')
+  13-15 ms on the title and in this log (PC 1.5 ms; also in DECK LOG 4, so not new) - needs a CPU profile on the Deck.
+  2026-12-09 FROGACUDA'S AA FIX (his Source.zip, built on our v3 zip; NOT merged whole - it also undid the wide title,
+  the 231-line screen height, HUD pyramids after a load, Excellent threads, nearest scale, CRT pre-passes, light half
+  scale, bonus steering / height, test hooks). Taken: pages are never multisampled; only the polygons are, in their
+  own MSAA layer averaged over the page (triangle_gpu.h new_page / native_polygon_target, side-page window offset);
+  "Polygon antialiasing" 4x / 2x / Off is live and off under a CRT (CRT++ hides it). Default 4x now costs what Off did:
+  this PC 1280x800 Remaster 0.36-0.40 -> 0.32-0.37 ms, CRT++ 0.73-0.78 -> 0.63-0.69 (copies 0.07 -> 0.02, scan 0.15 -> 0.11).
+  Pictures: 4x new = 4x old (1920x1080, Remaster + Enhanced, no pixel > 16 off). Not taken (ours already covers it):
+  his CRT++ inputs shrunk to window size (= our nearest page scale + 1280x800 layered shrink).
+  THEN (owner: take his one-wide-page fix too) MERGED as version 3: branch frog-t2k-v3 = as received (on 293a1e4,
+  t2k_runtime only), merged with our fixes put back: window / CRT / menu / input / main files ours; in his code:
+  Remaster wide title (feedback history keeps >= 192 cells a side - NativeBuffers::feedback_margin, the history's
+  pages widened while it runs, narrowed after), HUD pyramids after a load, threaded Excellent zoom, light pages at
+  half scale (Page::unit / own()), page pool cap 64, GPU timer stages, Microsoft compiler include, star comment.
+  Fixed in his design: a page claims the side columns only when drawn into its margin (RasterPage::margin_used;
+  the title's empty overlay hid the swirl's left margin). Pictures vs the old play exe (1920x1080 / 1280x800 / 4K
+  end-of-bonus): identical in Remaster, Enhanced, Original, bonus round, wide title; CRT++ within its noise.
+  GPU ms a picture (this PC, 1280x800): Remaster 0.36-0.40 -> 0.29-0.34, CRT++ 0.72-0.78 -> 0.60-0.66, Enhanced
+  CRT++ 1.46-1.52 -> 0.90-0.99. Not checked: Melt-O-Vision, options-menu warp, margins > 192 (ultrawide), the Deck.
+  Tell Frogacuda: the overlay margin bug (margin_used) and the title's 192-cell reservoir.
+His new version (Tempest-2000-Enhanced-CRT-Star-Trails-Source.zip) built on our zip (d4f2048): branch frog-t2k-v2
+(fd5085a as received), merged as f3da367. Owner: take it whole - Remaster / CRT+ / CRT++ on his Direct3D 11
+renderer, our SDL GPU back end retired. ctest t2kn_state passes; picture check (Original) identical to his.
+- Fixed in his code: present_history (the melt) copied the live pages with a text layer open and finished it ->
+  crash when a bonus round ring is collected as the melt starts (owner's report: yellow screen, no melt). Tell Frog.
+- Measured (vsync on, 120 Hz, owner's states, CPU of one core): pup2 old 32% / new 36-39%, tri3 old 29-33% /
+  new 22%; the uncapped frame rate (his "twice as fast") not measured yet.
+- Done after the merge (owner's list): bursts / award shatter reach the wide view's sides (photon clips widened,
+  the left trim kept for the blitter's timing but drawn untrimmed); bonus clouds into the side pages; the black
+  band = 9 empty lines (pictures start at half-line 45 of 27..507): the window shows the 231 lines that hold
+  pictures (the CRT renders at the larger size; SDL's overscan presentation lost the D3D11 device - done by hand);
+  Remaster's title wide (wide_title; logo placed in the 768-cell history).
+- Next: owner tests by hand (Remaster look vs ours, bonus rings, melts); refresh the play folder when approved;
+  remove remaster.cpp's REMASTER_NATIVE branches (only the retired bridge used them); the open items below
+  (top band, bonus cloud, 0.25 s hitch) to recheck on version 2.
+
+## Native T2K: parked and next (2026-12-08, before version 2)
+Parked by the owner: Frogacuda is working on a NEW VERSION of his native T2K (big performance improvements, he
+says). Integrate that first, then carry on with the items below.
+
+MERGING HIS NEW VERSION (as for T3K: frog-stable / frog-r3):
+- Local branch frog-t2k-v1 = commit 2dfa1d7, his game files exactly as received (checked byte for byte against
+  Downloads\Tempest-2000-Native-Source.zip). Our changes to his game code since: 20 files, +291 / -19 lines
+  (save states, draw roles, rebuild_graphics, nested layered cells, hooks); app: 4 files, +403.
+- Recipe: branch from frog-t2k-v1, copy his new src\ over src\t2k_runtime\game (and app\ where it applies),
+  commit "as received", merge into main; resolve only where both changed the same lines.
+- Then: ctest (t2kn_state), python -I tools\t2kn_pictures_check.py (needs his NEW original src as the reference),
+  frame times on the owner's states (T2KN_FRAMETIMES; logs\owner_tri3, logs\owner_bonus, logs\owner_pup2)
+  against the current build, to measure his speed claim. Likely real work: his page / rasterizer interface if it
+  changed (t2kn_gpu.cpp implements TriangleRasterizer + FeedbackShader), his four D3D11 specials (blade, shot,
+  ground, menu warp: ported line for line), the state archive if his game data changed (old states then refused).
+
+OPEN ITEMS (owner's reports) - ALL FIXED (owner, 2026-12-11; kept as history):
+- BLACK BAND AT THE TOP (owner: "cuts off a row of pixels at the top", all screens, seen in the bonus round,
+  state logs\owner_bonus\bonus.state): measured at 1440x1080: the top 40 px are black in Remaster, Enhanced AND
+  Original (9 Jaguar lines of 240, 4.5 px each; Original 41, hi-res 40). So it is the cartridge framing in his
+  engine (first_line = word 0x18d32 + 2; cartridge_boot.cpp: y 266, height 241), not the hi-res modes. The
+  emulated t2k.exe title is lit from line 6 to 237 of 240; native's from about 9 to 239 (the swirl reaches the
+  bottom edge): native may sit about 3 lines lower - NOT confirmed (my one alignment attempt compared different
+  moments). Next: same screen, same moment in both (a static screen), compare line by line; then decide: shift
+  to match the Jaguar, or crop the overscan lines (a TV hides them).
+- BONUS ROUND CLOUD CUT AT THE SIDES at the top of the screen in 4:3 (later in the bonus round): not looked at.
+- A 15-20 ms picture about every 0.25 s in play (both modes; frame log, before the nested-layer fix too).
+
+DONE 2026-12-11 (bridge + binary shaders; m7 / scar stay: the emulated T2K's Remaster draws with them; a slimmer
+Frogacuda zip not made):
+NEXT (offered, owner to confirm the order): delete the bridge (remaster.cpp + glue; m7 / scar shaders go with it);
+shaders stored as binary (#embed) + DXIL stripped (-Qstrip_debug -Qstrip_reflect: 138 -> 95 KB measured) - all
+programs, smoke test; then a slimmer zip for Frogacuda (shader headers 1.75 MB of hex text = 285 KB of bytes;
+that is what read as "800% more code").
+
 ## Tempest Collection (owner's plan 2026-11-13)
 The project is now a Tempest collection: one launcher, each game the best version of itself.
 1. **Tempest 2000** (Jaguar, 1994): done in this repo (remaster renderer, smooth motion, stick controls).
@@ -987,6 +1251,62 @@ Steps
 Fallback if the core won't build or is unstable on Windows: ship standalone Vita3K (official prebuilt) in portable
 mode with a launcher (game copied into ux0/app/PCSB00494, run by title id, fullscreen).
 
+## T2point5K plan (owner 2026-12-08: "Tempest 2.5K" - native T2K with the VLM as its background)
+Idea: native T2K (t2k_native.exe) with the VLM-1 light synth playing to T2K's own music IN PLACE OF THE STARFIELD.
+A mode / app of its own ("Tempest 2.5K"). Supersedes the helper-process route of the VLM-1 Mode plan below: that
+needed a second Virtual Jaguar in another process; native T2K has no emulator, so the VLM links straight in.
+
+Why it is a moderate job (assessed 2026-12-08):
+- C:\Lightsynth's NATIVE VLM (its CLAUDE.md "The native loop (src/vlm_engine)"; commits a186eba..88d2f7c):
+  vlm_engine::Engine - Start(core, bank, effect), Push(16-bit stereo pairs at 44.1 kHz), Frame(), Picture()
+  (0x00RRGGBB, vlm_picture::kWidth x kHeight), Select(bank, effect), SetWide(side) (widescreen canvas), SetPad /
+  SetVlmMode (the interactor). Every part checked exact against the emulated VLM; 0.6 ms CPU a frame (60 Hz). Our own
+  code, MIT-0 (~5,200 lines of src/vlm_*; leave behind vlm_blitcheck / vlm_cart's emulator parts / vlm2_* (Nuon)).
+- The core comes from mwenge's VirtualLightMachine.jag (free download, MD5 0c29604b...; vlm_machine checks size +
+  FNV-1a): the player supplies it in game\ like the cartridge - never in git or a release.
+- Frogacuda's renderer already keeps the stars on their own page (triangle_gpu.h Page::starfield; star_texture in
+  collection_crt.cpp's layered CRT++), so there is a clean slot for the VLM picture.
+- Gameplay untouched: the game still draws its stars, they just aren't shown - timing, save states, scores as now.
+
+Steps:
+1. Bring the native VLM over (src/vlm/ or third_party-style, its notices; a static library beside t2kn_game), plus
+   the bit of vlm_cart that pulls the core out of VirtualLightMachine.jag. Small. Check: Lightsynth's vlm.exe and ours
+   give the same picture for the same .wav (headless, a hash per frame).
+2. Feed it T2K's own music: native T2K's mixer output (HostAudioMixer samples) resampled to 44.1 kHz -> Push. Small.
+3. Draw it where the starfield is: the Picture uploaded each 60 Hz VLM frame as a texture behind the web (held or
+   blended between frames at 120 Hz), brightness slider, widescreen via SetWide to the window's width; decide how it
+   feeds the CRT++ trails (own layer? none?). The real job, inside his Direct3D 11 renderer. Medium.
+4. The mode: launcher choice on Tempest 2000 (JAGUAR / NATIVE / 2.5K, or its own tile) or a Graphics choice; settings:
+   VLM brightness, effect per level / fixed / random, change at the warp; skip the near-black effects
+   (Lightsynth vlm_fx::Dark). Small.
+5. Owner tunes by eye: effects per level, how bright before the web is hard to read, title / bonus rounds / warp.
+First playable: about 1-2 sessions (mostly step 3). Start in a fresh session.
+FIRST TRY (2026-12-09, owner: "victory lap"): steps 1-4 in a first form.
+- src/vlm = Lightsynth's native VLM as at its 88d2f7c (17 .cpp + headers, its MIT-0 LICENSE), library t2kn_vlm.
+  Not yet checked frame-for-frame against Lightsynth's vlm.exe (step 1's check).
+- app/vlm_layer.h: core from VirtualLightMachine.jag (game\ beside the exe, the exe's folder, the cartridge's folder);
+  the engine on its OWN THREAD at 60 Hz (the Deck's main thread is full); T2K's mixed sound (music + effects, before
+  volume) resampled to 44.1 kHz -> Push (<= 3 frames kept); SetWide from the window's aspect; effect per level =
+  cwave ($83ee) stepping by 7 through banks 1-8 minus the dark six.
+- triangle_gpu.h: Remaster only. Photons with role starfield (bonus / warp, programs 0x81a526 / 0x81afae sel 3) AND
+  star_plane (gameplay stars, 0x81f6a2 sel 1) are not drawn; draw_vlm after the scan: a copy of the picture, the VLM
+  added where the picture is dark (under=(1-4*max(rgb))^2) so the bonus ground / web / HUD stay; faded in 0.4 s while
+  stars are being hidden (last 250 ms), out when they stop (title has none). Goes through CRT / CRT++ as the picture.
+- Menu (Remaster): "Light synth (VLM-1)" Off / In place of stars (t2k_vlm), brightness 0.05-1 (t2k_vlm_bright, 0.6).
+Shots (logs-userdata states): gameplay, bonus round, CRT++, title fine. NOT measured: VLM thread cost on the Deck
+(Lightsynth: 1.4-1.6 ms a frame at 16:10-16:9 on this PC). Open for the owner: brightness, effects per level, warp.
+Owner (Deck): "unbearably sick". Then: Option (Y) in play = another effect at random (Layer::reroll, toast with
+its name, kept until the next level; T2KN_VLM_REROLL=N tests); bonus rounds keep their own stars, no VLM (owner:
+"more chill as intended"; bonus_motion_picture -> Layer::bonus).
+Then each level's effect at random too (owner: "a fun mode"; random_effect, never the one shown; also on loading a
+state). Owner's VETO list (2026-12-09): 3-2 3-4 4-1 4-5 9-5 9-6 + all of bank 10 -> bank 9's other seven
+now in; pool = banks 1-9 minus the dark six and the vetoes = 69 effects (vlm_layer.h effects()).
+Brightness default 100% (owner). LAUNCHER (owner: "Tempest 2500 as its own launch option under Native"):
+t2k_version = jaguar / native / t2500 (UP / DOWN cycle; Game::args = " --t2500"; title TEMPEST 2500; "game files
+needed" without game\VirtualLightMachine.jag). t2k_native --t2500 (t2k_vlm::tempest2500): settings::Set (memory only,
+re-applied each refresh) t2k_enhanced=2 + t2k_vlm=1; without it t2k_vlm=0. Menu: no Graphics choice in 2500, only
+the brightness; window + menu titled TEMPEST 2500. Tested: launcher dry run + both modes from Enhanced settings.
+
 ## VLM-1 Mode plan (owner 2026-12-01: instead of Neon - "period accurate, like T3K is")
 Idea: Jeff Minter's Virtual Light Machine (VLM-1, the Jaguar CD's built-in light synth, 1994) as a live background in
 Tempest 2000, reacting to T2K's own music. Same machine, same year: every pixel genuine Jaguar. T2K never had a CD
@@ -1509,6 +1829,9 @@ features unless they are rebuilt.
   (had to quit). Not seen again; usually fine on both devices. No log then; since fd6dc62 every game started by the
   launcher logs to userdata\logs\<game>.log (TxK: a heartbeat every 600 frames with sound samples / peak). If it
   comes back: read txk.log (or txk.old.log if TxK was started again since).
+- TxK (Vita3K) crashed once at the title in the v1.6.1 smoke test (2026-12-05: exit 3221225477 = access violation,
+  no picture); 3 reruns passed, nothing in txk.exe / the core changed since v1.6.0. If it comes back: run
+  smoke_test --only txk in a loop and keep the crash's log.
 
 ### Decided against / parked (owner 2026-11-17)
 - Launcher: high scores on the panels (too cluttered), remembering the last game, a controls card - no.
@@ -1517,7 +1840,7 @@ features unless they are rebuilt.
 - T2K performance plan (above): not needed for now (Deck fine with the 60 lock); keep it for the end.
 
 ### Housekeeping
-- CLAUDE.md "Where we are" is long session history: trim it to the current state + pointers here.
+- DONE 2026-12-11: CLAUDE.md "Where we are" trimmed to the current state; the history is NOTES.md "Session history".
 - A one-command smoke test before packaging (every game boots headless to play, the launcher renders, the README
   lines come out literally) - suggested, not decided.
 

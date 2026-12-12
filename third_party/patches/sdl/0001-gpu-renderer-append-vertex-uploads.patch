@@ -1,0 +1,125 @@
+Tempest Collection patch for SDL 3.4.16 (applied by tools/get_third_party.sh after cloning).
+
+GPU renderer: vertex uploads append within one buffer per command buffer instead of cycling the whole buffer on
+every flush. Every render target change flushes, so a picture with many target changes held a fresh vertex buffer
+copy per flush, and a flush bigger than any before released them all to start again at that exact size: the driver
+allocated and waited mid-picture the first time a big effect showed (15-60 ms pictures in native Tempest 2000).
+The buffer is now cycled once per command buffer and grows by doubling.
+
+diff --git a/src/render/gpu/SDL_render_gpu.c b/src/render/gpu/SDL_render_gpu.c
+--- a/src/render/gpu/SDL_render_gpu.c
++++ b/src/render/gpu/SDL_render_gpu.c
+@@ -108,6 +108,8 @@ typedef struct GPU_RenderData
+         SDL_GPUTransferBuffer *transfer_buf;
+         SDL_GPUBuffer *buffer;
+         Uint32 buffer_size;
++        Uint32 used; // bytes written this command buffer: each flush appends (cycling only at a command buffer's start)
++        Uint32 base; // where the current flush's vertices start
+     } vertices;
+ 
+     struct
+@@ -1067,7 +1069,7 @@ static void Draw(
+     SDL_GPUBufferBinding buffer_bind;
+     SDL_zero(buffer_bind);
+     buffer_bind.buffer = data->vertices.buffer;
+-    buffer_bind.offset = offset;
++    buffer_bind.offset = data->vertices.base + offset;
+     SDL_BindGPUVertexBuffers(pass, 0, &buffer_bind, 1);
+     PushVertexUniforms(data, cmd);
+ 
+@@ -1087,6 +1089,8 @@ static void ReleaseVertexBuffer(GPU_RenderData *data)
+     }
+ 
+     data->vertices.buffer_size = 0;
++    data->vertices.used = 0;
++    data->vertices.base = 0;
+ }
+ 
+ static bool InitVertexBuffer(GPU_RenderData *data, Uint32 size)
+@@ -1118,21 +1122,37 @@ static bool InitVertexBuffer(GPU_RenderData *data, Uint32 size)
+     return true;
+ }
+ 
++// Each flush (every render target change, among others) used to cycle the whole vertex buffer: a fresh copy per
++// flush, so a picture with many target changes held as many copies, and a flush bigger than any before released
++// them all to start again at that exact size (allocations and waits mid-picture, the first time a big effect shows).
++// Flushes now append within one buffer per command buffer, cycled once at its first upload; the buffer grows by
++// doubling (Tempest Collection patch).
+ static bool UploadVertices(GPU_RenderData *data, void *vertices, size_t vertsize)
+ {
+     if (vertsize == 0) {
+         return true;
+     }
+ 
+-    if (vertsize > data->vertices.buffer_size) {
++    Uint32 start = (data->vertices.used + 15) & ~15u;
++    if ((size_t)start + vertsize > data->vertices.buffer_size) {
++        // the old buffer stays alive until the queued draws that use it are done (SDL releases it then)
++        Uint32 size = data->vertices.buffer_size ? data->vertices.buffer_size : (1 << 16);
++        while ((size_t)size < vertsize * 2 || (size_t)size < (size_t)start * 2) {
++            size *= 2;
++        }
+         ReleaseVertexBuffer(data);
+-        if (!InitVertexBuffer(data, (Uint32)vertsize)) {
++        if (!InitVertexBuffer(data, size)) {
+             return false;
+         }
++        start = 0;
+     }
++    const bool cycle = (start == 0);
+ 
+-    void *staging_buf = SDL_MapGPUTransferBuffer(data->device, data->vertices.transfer_buf, true);
+-    SDL_memcpy(staging_buf, vertices, vertsize);
++    Uint8 *staging_buf = (Uint8 *)SDL_MapGPUTransferBuffer(data->device, data->vertices.transfer_buf, cycle);
++    if (!staging_buf) {
++        return false;
++    }
++    SDL_memcpy(staging_buf + start, vertices, vertsize);
+     SDL_UnmapGPUTransferBuffer(data->device, data->vertices.transfer_buf);
+ 
+     SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(data->state.command_buffer);
+@@ -1144,15 +1164,19 @@ static bool UploadVertices(GPU_RenderData *data, void *vertices, size_t vertsize
+     SDL_GPUTransferBufferLocation src;
+     SDL_zero(src);
+     src.transfer_buffer = data->vertices.transfer_buf;
++    src.offset = start;
+ 
+     SDL_GPUBufferRegion dst;
+     SDL_zero(dst);
+     dst.buffer = data->vertices.buffer;
++    dst.offset = start;
+     dst.size = (Uint32)vertsize;
+ 
+-    SDL_UploadToGPUBuffer(pass, &src, &dst, true);
++    SDL_UploadToGPUBuffer(pass, &src, &dst, cycle);
+     SDL_EndGPUCopyPass(pass);
+ 
++    data->vertices.base = start;
++    data->vertices.used = start + (Uint32)vertsize;
+     return true;
+ }
+ 
+@@ -1422,6 +1446,7 @@ static SDL_Surface *GPU_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect
+     SDL_WaitForGPUFences(data->device, true, &fence, 1);
+     SDL_ReleaseGPUFence(data->device, fence);
+     data->state.command_buffer = SDL_AcquireGPUCommandBuffer(data->device);
++    data->vertices.used = 0;
+ 
+     void *mapped_tbuf = SDL_MapGPUTransferBuffer(data->device, tbuf, false);
+ 
+@@ -1514,6 +1539,7 @@ static bool GPU_RenderPresent(SDL_Renderer *renderer)
+     }
+ 
+     data->state.command_buffer = SDL_AcquireGPUCommandBuffer(data->device);
++    data->vertices.used = 0;
+ 
+     return true;
+ }
+@@ -1834,6 +1860,7 @@ static bool GPU_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL_P
+     data->state.viewport.min_depth = 0;
+     data->state.viewport.max_depth = 1;
+     data->state.command_buffer = SDL_AcquireGPUCommandBuffer(data->device);
++    data->vertices.used = 0;
+ 
+     SDL_SetPointerProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_GPU_DEVICE_POINTER, data->device);
+ 

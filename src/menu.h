@@ -26,7 +26,7 @@ enum Action : int {
   kGameAction = 100
 };
 
-enum class Kind { Header, Sub, Choice, Number, Button, Bind, ResetBinds, ResetAll, Text };
+enum class Kind { Header, Sub, Choice, Number, Button, Bind, ResetBinds, ResetAll, Text, KeyBind, ResetKeys };
 
 struct Item {
   Kind kind = Kind::Header;
@@ -66,6 +66,7 @@ struct Page {
   Item* Text(const std::string& label, const std::string& key, const std::string& def, int max_chars, int action);
   // A "Buttons" fold in the current section: one row per controls:: function (A on it, then a button) and "Reset
   // buttons to defaults".
+  // The pad's buttons per function, then a "Keyboard" fold: the movement keys and the keys per function.
   void Binds(const std::string& label = "Buttons");
   // "Reset all settings to defaults": A, then A again to confirm; every Choice / Number on the page (shown or not)
   // goes back to its default. Button bindings keep their own reset.

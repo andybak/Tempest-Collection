@@ -66,6 +66,11 @@ void HandleEvent(const SDL_Event& e) {
   }
 }
 
+SDL_Gamepad* Other(SDL_Gamepad* primary) {
+  for (auto* pad : g_open) if (pad != primary) return pad;
+  return nullptr;
+}
+
 SDL_Gamepad* Current() {
   SDL_Gamepad* pad = nullptr;
   const std::string want = settings::Str("controller", "auto");

@@ -18,8 +18,18 @@ std::filesystem::file_time_type g_stamp{};
 
 const char* kDefaults = R"(# Tempest 2000 settings. Edit while the game runs and press F5 to reload.
 
-# Stick controls: lr = push left / right to move (tuned ramp), aim = point the stick at the lane you want.
+# Stick controls: lr = push left / right to move (tuned ramp), aim = point the stick at the lane you want,
+# direct = the stick's deflection is the speed (native T2K).
 stick_mode = lr
+direct_deadzone = 0.12
+direct_curve = 2.0
+
+# Native T2K (t2k_native.exe): 3D sound, at most two sound effects at once, graphics (2 = our Remaster, 1 = Frogacuda's Enhanced, 0 =
+# the cartridge's picture), frame cap (0 = the monitor's refresh; 30 / 60 / 120).
+t2k_spatial_audio = 1
+t2k_two_effects = 0
+t2k_enhanced = 2
+t2k_frame_cap = 0
 
 # Camera (LB in game): 0 = standard (follows the claw), 1 = whole web (fixed), 2 = close-up. Kept between games.
 camera_view = 0

@@ -6,6 +6,11 @@ Checks (each runs with its own --userdata under logs/smoke/, never the owner's s
   t2k  headless boot -> level select -> play (the known script), the picture at field 2290 (remaster off:
        headless, the remaster's own drawing isn't in the picture - only the HUD would be)
   t3k  native: --check in a small window (boot -> play -> name entry), picture 900 in play
+  t2kn native T2K (t2k_native.exe, default Graphics = Remaster) in a 960x720 window: fire pressed every 150
+       refreshes (title -> level select -> play), the window at refresh 1800 in play (T2KN_PRESS / T2KN_WINSHOT count
+       display refreshes: a window here runs at ~60 a second)
+  t2500 the same with --t2500: also "light synth: started" (VirtualLightMachine.jag from the cartridge's folder or
+       build/game; skipped when it isn't there)
   t81  headless attract, rev 3 and Tempest Tubes (setting version)
   txk  headless boot to the title
   launcher  one frame (--shot)
@@ -40,7 +45,7 @@ def lit(path, min_lit=0.01):
     return sum(hist[24:]) / max(1, sum(hist))
 
 
-def run(name, args, pictures, expect=(), timeout=900, min_lit=0.03):
+def run(name, args, pictures, expect=(), timeout=900, min_lit=0.03, env=None):
     """Runs one program; returns (name, ok, note, pictures). min_lit: the share of its pictures that must be lit
     (play pictures and the launcher are 20 %+, menus 4-6 %, t81's thin vectors under 2 %, a HUD alone ~1 %)."""
     log = os.path.join(OUT, name + '.txt')
@@ -50,7 +55,8 @@ def run(name, args, pictures, expect=(), timeout=900, min_lit=0.03):
     t0 = time.time()
     try:
         with open(log, 'w') as f:
-            r = subprocess.run(args, stdout=f, stderr=subprocess.STDOUT, cwd=ROOT, timeout=timeout)
+            r = subprocess.run(args, stdout=f, stderr=subprocess.STDOUT, cwd=ROOT, timeout=timeout,
+                               env=dict(os.environ, **env) if env else None)
         code = r.returncode
     except subprocess.TimeoutExpired:
         return name, False, f'timed out after {timeout} s', pictures
@@ -80,11 +86,11 @@ def run(name, args, pictures, expect=(), timeout=900, min_lit=0.03):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dist', action='store_true', help='also check the play folder (dist/TempestCollection)')
-    ap.add_argument('--only', default='', help='comma list of t2k, t3k, t81, txk, launcher, menus')
+    ap.add_argument('--only', default='', help='comma list of t2k, t2kn, t2500, t3k, t81, txk, launcher, menus')
     ap.add_argument('--no-windows', action='store_true', help='skip the window tests (menus)')
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
-    want = set(a.only.split(',')) if a.only else {'t2k', 't3k', 't81', 'txk', 'launcher', 'menus'}
+    want = set(a.only.split(',')) if a.only else {'t2k', 't2kn', 't2500', 't3k', 't81', 'txk', 'launcher', 'menus'}
     if a.no_windows:
         want.discard('menus')
     o = lambda n: fwd(os.path.join(OUT, n))
@@ -96,11 +102,24 @@ def main():
         headless.append(('t2k play', [os.path.join(B, 't2k.exe'), jag, '--headless', '--frames=2300', ud('t2k'),
                          '--set=remaster=0', '--press=400:b', '--press=600:b', '--press=800:b', '--press=1000:b', '--press=1500:b',
                          '--shot=2290:' + o('t2k_play.bmp')], [o('t2k_play.bmp')], ['loaded'], 900, 0.10))
+    for g in ('t2kn', 't2500'):
+        if g not in want:
+            continue
+        if g == 't2500' and not any(os.path.exists(os.path.join(d, 'VirtualLightMachine.jag'))
+                                    for d in (ROOT, os.path.join(B, 'game'), B)):
+            print('SKIP  t2500 play       no VirtualLightMachine.jag beside the cartridge or in build\\game', flush=True)
+            continue
+        pic = o(g + '_play.bmp')
+        env = {'T2KN_WINDOW': '960x720', 'T2KN_WINSHOT': '1800:' + pic,
+               'T2KN_PRESS': ','.join(f'{150 * i}:fire' for i in range(1, 13))}
+        headless.append((g + ' play', [os.path.join(B, 't2k_native.exe'), jag, ud(g), '--quit-after=45']
+                         + (['--t2500'] if g == 't2500' else []), [pic],
+                         ['winshot 1800'] + (['light synth: started'] if g == 't2500' else []), 300, 0.10, env))
     if 't3k' in want:
         # native T3K (2026-11-25): no headless mode; --check plays a scripted game in a small window (boot -> level
         # select -> play). Since Frogacuda's stable checkpoint (2026-11-26, 120 Hz scene timing) it plays on until
-        # --fine-check-limit gameplay updates (~3,860 pictures at the 60 Hz default and gameplay 22, 2026-11-27);
-        # picture 3700 is in play on level 1.
+        # --fine-check-limit gameplay updates (~3,860 pictures at the 60 Hz default and gameplay 22, 2026-11-27;
+        # gameplay 20 since 2026-12-12: still in play at 3700, passed); picture 3700 is in play on level 1.
         headless.append(('t3k play', [os.path.join(B, 't3k.exe'), '--check', '--fine-check-limit=600',
                          '--winsize=960x720', ud('t3k'), '--winshot=3700:' + o('t3k_play.bmp')], [o('t3k_play.bmp')],
                          ['Native selected level', 'Native bounded soak'], 300, 0.08))
@@ -174,4 +193,5 @@ def main():
     sys.exit(1 if failed else 0)
 
 
-main()
+if __name__ == '__main__':
+    main()

@@ -60,9 +60,9 @@ struct RuntimeCalls:BootMenuEntryServices,MainDispatchServices,GameSetupEntrySer
     bool level_selection(const LevelSelectionInput& input,uint32_t& result)override{
         bool combat=scenario=="--check-combat";unsigned level=8;
         if(combat)if(auto* value=std::getenv("TEMPEST_CHECK_LEVEL"))level=unsigned(std::strtoul(value,nullptr,10));
-        if(combat&&level>14)return false;
+        if(combat&&level>128)return false; // above 14 needs the level unlocked (T3K_CHECK_PROGRESS=1 + t3k_progress.txt)
         unsigned at=33;
-        if(combat){if(level>=8){host.schedule_button(at,0x400);at+=45;}for(unsigned i=0;i<level%8;++i){host.schedule_button(at,0x200);at+=45;}}
+        if(combat){for(unsigned i=0;i<level/8;++i){host.schedule_button(at,0x400);at+=45;}for(unsigned i=0;i<level%8;++i){host.schedule_button(at,0x200);at+=45;}}
         host.script_button(host.check()?0x4000:0,combat?at+5:scenario=="--check-level"?95:35);
         if(host.check()&&scenario=="--check-level")host.schedule_button(33,0x200);
         bool ok=run_level_selection(memory,input,flow,result,0xFFFFFFFF);host.script_button(0);
@@ -96,16 +96,26 @@ struct RuntimeCalls:BootMenuEntryServices,MainDispatchServices,GameSetupEntrySer
     }
 };
 #include "t3k_runtime/native_continuation.h"
+// Start-up failed at a named step (2026-12-07, a player's request: T3K exited with code 1 and no message on a Retroid
+// Pocket Flip 2 / ROCKNIX / FEX; every start-up step now says which one failed). Printed, and in a message box outside
+// checks (a player starting from the launcher sees no console). sdl: add SDL_GetError().
+int StartupFailed(const char* step,bool check,bool sdl=false){
+    std::string text=std::string("Tempest 3000 could not start: ")+step;
+    if(sdl){const char* e=SDL_GetError();text+=std::string(" (SDL: ")+(e&&*e?e:"no message")+")";}
+    std::fprintf(stderr,"%s\n",text.c_str());std::fflush(stderr);
+    if(!check)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Tempest 3000",(text+"\n\nPlease include this message in a bug report.").c_str(),nullptr);
+    return 1;
+}
 int run(const char* image,const std::string& scenario){bool check=!scenario.empty();
     activeTiming=NativeTimingProfile::read();
     NativeDiscImage disc(image);std::vector<uint8_t> program;NativeBootImage boot;std::string error;
-    if(!disc.read_file("NUON.RUN",program)||!load_native_boot_image(program,boot,error)){std::fprintf(stderr,"Disc load failed: %s\n",error.c_str());return 1;}
-    NativeFrameMemory memory;for(unsigned i=0;i<3;++i)if(!memory.load(NativeFrameMemory::Bank(i),boot.banks[i]))return 1;
-    uint32_t stack;if(!memory.read32(0x804FBA4C,stack)||!initialize_driver_bss(memory))return 1;
+    if(!disc.read_file("NUON.RUN",program))return StartupFailed("reading the disc: NUON.RUN not found or unreadable (is the image a Tempest 3000 disc?)",check);if(!load_native_boot_image(program,boot,error))return StartupFailed(("loading NUON.RUN: "+error).c_str(),check);
+    NativeFrameMemory memory;for(unsigned i=0;i<3;++i)if(!memory.load(NativeFrameMemory::Bank(i),boot.banks[i]))return StartupFailed(("loading program bank "+std::to_string(i)).c_str(),check);
+    uint32_t stack;if(!memory.read32(0x804FBA4C,stack))return StartupFailed("reading the stack address",check);if(!initialize_driver_bss(memory))return StartupFailed("initialize_driver_bss",check);
     struct ScoreGuard{NativeFrameMemory& memory;~ScoreGuard(){auto bank=memory.bank(NativeFrameMemory::system);t3kscores::Flush(bank.data(),bank.size());}} scoreGuard{memory};
     NativeRuntimePlatform platform(memory,stack);NativeAudioBackend audio(memory,0);NativeNiseInitialization initializer(memory,audio,platform);NativeSdkDrawing drawing(memory);
     std::array<NativeControllerPort,9> ports{};ports[1]=native_pad_record({true});NativeControllers controllers(memory,ports);BootMainArguments args;
-    if(!prepare_boot_main(memory,controllers,args))return 1;
+    if(!prepare_boot_main(memory,controllers,args))return StartupFailed("prepare_boot_main",check);
     struct Drawing:BootDrawingServices{
         NativeFrameMemory& memory;NativeRuntimePlatform& platform;NativeNiseInitialization& nise;NativeSdkDrawing& drawing;uint32_t stack;
         Drawing(NativeFrameMemory& m,NativeRuntimePlatform& p,NativeNiseInitialization& n,NativeSdkDrawing& d,uint32_t s):memory(m),platform(p),nise(n),drawing(d),stack(s){}
@@ -115,26 +125,29 @@ int run(const char* image,const std::string& scenario){bool check=!scenario.empt
         bool initialize_context(uint32_t c,uint32_t e)override{return initialize_graphics_context(memory,c,e);}
         bool copy_bitmap(uint32_t c,uint32_t s,uint32_t d,uint32_t r,uint32_t o)override{NativeBitmapTransfer transfer(memory,drawing,stack-0x220);return prepare_bitmap_blit(memory,transfer,c,s,d,r,o);}
     } startup(memory,platform,initializer,drawing,stack);
-    BootDrawingStage stage;if(!memory.begin()||!begin_boot_drawing(memory,startup,stack,stage)||!finish_boot_bitmap(memory)||!initializer.commit_processor()){std::fprintf(stderr,"Startup drawing/audio failed: %s\n",drawing.failure().c_str());return 1;}memory.commit();
+    BootDrawingStage stage;if(!memory.begin()||!begin_boot_drawing(memory,startup,stack,stage)||!finish_boot_bitmap(memory)||!initializer.commit_processor())return StartupFailed(("startup drawing / audio: "+drawing.failure()).c_str(),check);memory.commit();
     NativeAudioStreamQueue stream;NativeMedia media(disc);
     NativeStreamProgress progress(memory,media,stream);
     audio.set_stream(&stream);NativeDriverAudio driver(memory,audio,stream,progress);NativeBootMusic music(memory,media,audio,driver);
-    if(!memory.begin()||!audio.begin_frame()||!media.begin_frame()||!begin_boot_music(memory,music,stack))return 1;memory.commit();audio.commit_frame();media.commit_frame();
-    auto reads=stream.take_reads();if(!memory.begin()||!stream.begin_frame()||!media.begin_frame())return 1;for(auto& read:reads)if(!media.accept(read))return 1;unsigned completed;
-    if(!media.deliver(memory,stream,4096,completed))return 1;memory.commit();stream.commit_frame();media.commit_frame();
-    SDL_Window* window=SDL_CreateWindow("Tempest 3000",collection.width,collection.height,(check?SDL_WINDOW_HIDDEN:0)|SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY);std::unique_ptr<SDL_Window,decltype(&SDL_DestroyWindow)> windowOwner(window,SDL_DestroyWindow);
+    if(!memory.begin()||!audio.begin_frame()||!media.begin_frame())return StartupFailed("boot music: frame start",check);if(!begin_boot_music(memory,music,stack))return StartupFailed("boot music",check);memory.commit();audio.commit_frame();media.commit_frame();
+    auto reads=stream.take_reads();if(!memory.begin()||!stream.begin_frame()||!media.begin_frame())return StartupFailed("media: frame start",check);for(auto& read:reads)if(!media.accept(read))return StartupFailed("media: accepting a disc read",check);unsigned completed;
+    if(!media.deliver(memory,stream,4096,completed))return StartupFailed("media delivery (reading the disc)",check);memory.commit();stream.commit_frame();media.commit_frame();
+    SDL_Window* window=SDL_CreateWindow("Tempest 3000",collection.width,collection.height,(check&&!SDL_getenv("T3K_CHECK_VISIBLE")?SDL_WINDOW_HIDDEN:0)|SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY);std::unique_ptr<SDL_Window,decltype(&SDL_DestroyWindow)> windowOwner(window,SDL_DestroyWindow);
     SDL_Renderer* renderer=window?t3knative::CreateRenderer(window):nullptr;
     auto destroyRenderer=[](SDL_Renderer* value){pixfont::Shutdown();t3knative::ShutdownPipeline();SDL_DestroyRenderer(value);};
     std::unique_ptr<SDL_Renderer,decltype(destroyRenderer)> rendererOwner(renderer,destroyRenderer);
-    if(!renderer)return 1;
+    if(!window)return StartupFailed("creating the window",check,true);
+    if(!renderer)return StartupFailed("creating the renderer",check,true);
     SDL_HideCursor();   // pad / keyboard only (shown again while the window is out of focus)
     if(!check&&settings::Num("fullscreen",1)!=0&&!collection.windowSize)SDL_SetWindowFullscreen(window,true);
     SDL_SetRenderVSync(renderer,collection.logicHz==24&&!check&&!collection.novsync&&settings::Num("vsync",1)!=0?1:0);
     int status=1;
     {
         NativeFrameRenderer pipeline;NativeBootRenderer worker(memory,platform,pipeline,renderer);uint32_t selected;
-        if(!begin_boot_worker(memory,worker,stack)||!select_boot_controllers(memory,selected))return 1;
-        NativeLiveHost host(media,stream,audio,window,renderer,check,scenario=="--live-check");if(scenario=="--check-mouse")settings::Set("controller","mouse");else if(check)settings::Set("controller","auto");if(!host.ready()){std::fprintf(stderr,"Audio device failed: %s\n",SDL_GetError());return 1;}
+        const char* why=nullptr;
+        if(!begin_boot_worker(memory,worker,stack,&why)){char at[32];std::snprintf(at,sizeof at," (stack %08X)",unsigned(stack));
+            return StartupFailed((std::string("begin_boot_worker: ")+(why?why:"?")+at+(worker.failure().empty()?"":"\n"+worker.failure())).c_str(),check);}if(!select_boot_controllers(memory,selected))return StartupFailed("select_boot_controllers",check);
+        NativeLiveHost host(media,stream,audio,window,renderer,check,scenario=="--live-check");if(scenario=="--check-mouse")settings::Set("controller","mouse");else if(check)settings::Set("controller","auto");if(!host.ready())return StartupFailed("opening the audio device",check,true);
         NativePreparationBackend compute(memory);NativeMenuFlow flow(memory,compute,audio,driver,host,pipeline,renderer,{0,0,960,640});RuntimeCalls calls(memory,flow,host);calls.scenario=scenario;
         // Native C ABI boot values, not a captured frame or a diagnostic poison
         // pattern. Defined C-main locals and stack ownership are retained;
@@ -163,23 +176,23 @@ int run(const char* image,const std::string& scenario){bool check=!scenario.empt
         // a finished session to the level reached) and saves nothing. Keep the furthest one in
         // userdata\t3k_progress.txt and raise c[3] at the main menu / game setup to max(it, the "Start level" setting),
         // exactly what entering that level's password does (the setup screen then shows its password). Never above
-        // 127: the setup labels (8001A5F4) refuse 128 (the last level password's value). Scripted runs leave it alone
+        // 128 ("level 129", the last level password, NOSDAFLOSSIE). Scripted runs leave it alone
         // (T3K_CHECK_PROGRESS=1 lets a --check run use it, for testing).
         const fs::path progressPath=collection.userdata/"t3k_progress.txt";const bool noProgress=check&&!std::getenv("T3K_CHECK_PROGRESS");
         uint32_t furthest=14;
-        if(!noProgress){if(FILE* f=std::fopen(progressPath.string().c_str(),"r")){unsigned shown=0;if(std::fscanf(f,"furthest_level=%u",&shown)==1&&shown>=15&&shown<=128)furthest=shown-1;std::fclose(f);}}
+        if(!noProgress){if(FILE* f=std::fopen(progressPath.string().c_str(),"r")){unsigned shown=0;if(std::fscanf(f,"furthest_level=%u",&shown)==1&&shown>=15&&shown<=129)furthest=shown-1;std::fclose(f);}}
         auto keepProgress=[&]{
             if(noProgress)return;
             uint32_t have=state.c[3];
             // In a game: what its end will credit (80020BFC: (level - 1) & ~1), so quitting mid-game keeps it too.
             if(state.phase==CollectionPhase::sessionStep&&state.session.phase!=GameSessionPhase::finished){uint32_t reached=(state.session.context[9]-1)&~1U;if(int32_t(reached)>int32_t(have))have=reached;}
-            if(int32_t(have)>int32_t(furthest)&&have<=127){furthest=have;
+            if(int32_t(have)>int32_t(furthest)&&have<=128){furthest=have;
                 std::error_code ec;fs::create_directories(collection.userdata,ec);
                 if(FILE* f=std::fopen(progressPath.string().c_str(),"w")){std::fprintf(f,"furthest_level=%u\n",furthest+1);std::fclose(f);}}
             if(state.phase!=CollectionPhase::selection&&state.phase!=CollectionPhase::setup)return;
             uint32_t want=settings::Num("t3k_keep_progress",1)!=0?furthest:14;
-            int chosen=int(settings::Num("t3k_start_level",0));if(chosen>=15&&chosen<=128)want=(std::max)(want,uint32_t(chosen-1));
-            if(int32_t(want)>int32_t(state.c[3])&&want<=127)state.c[3]=want;
+            int chosen=int(settings::Num("t3k_start_level",0));if(chosen>=15&&chosen<=129)want=(std::max)(want,uint32_t(chosen-1));
+            if(int32_t(want)>int32_t(state.c[3])&&want<=128)state.c[3]=want;
             if(check)std::printf("Native progress: phase %u, maximum level %u, furthest saved %u\n",unsigned(state.phase),state.c[3]+1,furthest+1);
         };
         NativeContinuation phaseCheckpoint;

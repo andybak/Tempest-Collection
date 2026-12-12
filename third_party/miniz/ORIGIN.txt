@@ -1,0 +1,2 @@
+miniz 2.2.0 (https://github.com/richgel999/miniz), MIT licence (LICENSE), unchanged: copied from MAME's
+bimg/tinyexr deps. Used by src/txkpc (TxK PC beta save states: deflate level 1).

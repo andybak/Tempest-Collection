@@ -6,6 +6,10 @@
 #include "settings.h"
 #include "lr_host.h"
 
+#include <windows.h>
+
+#include <algorithm>
+
 namespace txk_menu {
 namespace {
 
@@ -13,7 +17,27 @@ namespace {
 // Square, X to Triangle).
 const int kBit[kFnCount] = {-1, lr::B, lr::A, lr::Y, lr::X, lr::L, lr::R, lr::START, lr::SELECT};
 
+const char* const kMouseActions[] = {"none", "cross", "circle", "square", "triangle", "l", "r", "start", "select", "touch"};
+
 }  // namespace
+
+const char* const kMouseKeys[kMouseButtons] = {"mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2"};
+const char* const kMouseDefaults[kMouseButtons] = {"cross", "r", "circle", "none", "none"};
+
+double MouseRate() {
+  static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+  return std::clamp(settings::Num("mouse", wine ? 0 : 1), 0.0, 5.0);
+}
+
+uint16_t VitaButton(int fn) { return fn > kNone && fn < kFnCount ? uint16_t(1u << kBit[fn]) : 0; }
+
+int MouseAction(int i) {
+  if (i < 0 || i >= kMouseButtons) return kNone;
+  const std::string what = settings::Str(kMouseKeys[i], kMouseDefaults[i]);
+  for (int a = 1; a <= kMouseTouch; ++a)
+    if (what == kMouseActions[a]) return a;
+  return kNone;
+}
 
 void Install(bool from_launcher) {
   // Xbox layout by position: A = Cross, B = Circle, X = Square, Y = Triangle, Start = Start. Back opens this menu, so
@@ -25,6 +49,7 @@ void Install(bool from_launcher) {
   controls::Setup({{"cross", "Cross"}, {"circle", "Circle"}, {"square", "Square"}, {"triangle", "Triangle"},
                    {"l", "L"}, {"r", "R"}, {"start", "Start"}, {"select", "Select"}},
                   defaults);
+  controls::SetupKeys({"Z", "X", "A", "S", "Q", "W", "Return", "Tab"});   // (the fixed keys before they could be bound)
 
   menu::SetAccent(80 / 255.f, 200 / 255.f, 1.f);   // the launcher's colour for this game (launcher_view.cpp kStyles)
   menu::Page p;
@@ -41,6 +66,25 @@ void Install(bool from_launcher) {
   // PlayStation ones (the Cross / Circle / Square / Triangle symbols, L1 / R1 / L2 / R2).
   p.Choice("Button prompts", "button_prompts", {"xbox", "playstation"}, {"Xbox (A B LB LT)", "PlayStation (Cross L1 L2)"});
   p.Binds();
+  // A USB spinner / trackball / mouse turns the claw, with the pad (txk_main.cpp MouseClaw). The cursor is caught while
+  // it is on (Esc / Back opens this menu and lets it go). Off (0), mouse 1 touches the screen where it points, as before.
+  p.Header("SPINNER / MOUSE");
+  p.Number("Spinner / mouse (0 = off)", "mouse", 0, 5, 0.05, "%.2fx",
+           GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") ? 0 : 1);
+  auto mouse_on = [] { return MouseRate() > 0; };
+  p.Choice("  Spinner direction", "mouse_reverse", {"0", "1"}, {"Normal", "Reversed"})->when = mouse_on;
+  p.Choice("  Top speed", "mouse_speed", {"15", "30", "45", "60", "90", "0"},
+           {"15 lanes/s", "30 lanes/s", "45 lanes/s", "60 lanes/s", "90 lanes/s", "Unlocked"})->def_value = "0";
+  p.items.back().when = mouse_on;
+  static const char* const kLabels[kMouseButtons] = {"  Mouse 1 (left)", "  Mouse 2 (right)", "  Mouse 3 (middle)",
+                                                     "  Mouse 4 (side, back)", "  Mouse 5 (side, forward)"};
+  for (int i = 0; i < kMouseButtons; ++i) {
+    p.Choice(kLabels[i], kMouseKeys[i], {"cross", "r", "circle", "l", "square", "triangle", "start", "select", "touch", "none"},
+             {"Fire (Cross)", "Jump (R)", "Supertapper (Circle)", "Hold (L)", "Square", "Triangle", "Start", "Select",
+              "Touch the screen", "Nothing"})
+        ->def_value = kMouseDefaults[i];
+    p.items.back().when = mouse_on;
+  }
   p.Header("PICTURE");
   p.Button("Fullscreen", menu::kToggleFullscreen);
   p.Choice("Internal resolution (restart the game to apply)", "vita3k_resolution_multiplier", {"1", "2", "3", "4"},

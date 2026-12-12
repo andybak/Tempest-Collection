@@ -1,0 +1,37 @@
+From 85d7704c1349b5acac809a919747b131980dc97d Mon Sep 17 00:00:00 2001
+From: John <326213404+jedeyesniv-art@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:42:08 +0000
+Subject: [PATCH] libretro: llama_mame_ram - the main CPU's memory for t81.exe
+ (the spinner's direction per game state)
+
+---
+ src/osd/libretro/libretro-internal/libretro.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/osd/libretro/libretro-internal/libretro.cpp b/src/osd/libretro/libretro-internal/libretro.cpp
+index 94d4feca..85cf1968 100644
+--- a/src/osd/libretro/libretro-internal/libretro.cpp
++++ b/src/osd/libretro/libretro-internal/libretro.cpp
+@@ -1065,6 +1065,19 @@ bool retro_unserialize(const void *data, size_t size)
+ 
+ unsigned retro_get_region (void) { return RETRO_REGION_NTSC; }
+ 
++/* llama_mame_ram (Llamasoft collection, t81.exe): the main CPU's memory at addr, read directly (RAM / ROM; NULL where
++ * there is no plain memory, e.g. I/O). retro_get_memory_data's guess on Tempest is its vector RAM, without data. */
++extern "C" __declspec(dllexport) const uint8_t *llama_mame_ram(uint32_t addr)
++{
++   if (!mame_machine_manager::instance() || !mame_machine_manager::instance()->machine())
++      return NULL;
++   device_t *cpu = mame_machine_manager::instance()->machine()->root_device().subdevice("maincpu");
++   device_memory_interface *mem = NULL;
++   if (!cpu || !cpu->interface(mem) || !mem->has_space(AS_PROGRAM))
++      return NULL;
++   return static_cast<const uint8_t *>(mem->space(AS_PROGRAM).get_read_ptr(addr));
++}
++
+ void *find_mame_bank_base(offs_t start, address_space &space)
+ {
+    for (auto &bank : mame_machine_manager::instance()->machine()->memory().banks())
+-- 
+2.55.0.windows.5
+

@@ -18,6 +18,8 @@ struct Entry {
   std::string line1;               // "1994 - ATARI JAGUAR"
   std::string line2;               // "LLAMASOFT"
   std::string variant;             // "ACID" / "NUXX" (UP / DOWN change it), or empty
+  std::string art;                 // the art's file names if not the id's (TxK's PC beta: "txk_pc")
+  std::string link_hint;           // "X  FROGACUDA'S PAGE": X opens a web page (TxK's PC beta), shown in the hints
   std::string status;              // "", "setup needed", "not installed" ...
   std::vector<std::string> help;   // what to do, shown under the info while selected
   bool ready = true;

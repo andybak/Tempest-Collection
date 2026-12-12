@@ -15,6 +15,9 @@ void Install(bool from_launcher) {
   controls::Setup({{"fire", "Fire"}, {"jump", "Jump"}, {"zap", "Superzapper"}, {"option", "Option"},
                    {"pause", "Pause"}, {"camera", "Camera view"}},
                   defaults);
+  // Keys: as the fixed keyboard was before they could be bound (Z fire, X jump, C Superzapper, O Option, P / Enter
+  // Pause); V camera is new.
+  controls::SetupKeys({"Z", "X", "C", "O", "P, Return", "V"});
 
   auto aim = [] { return settings::Str("stick_mode", "lr") == "aim"; };
   auto lr = [aim] { return !aim(); };
@@ -31,6 +34,8 @@ void Install(bool from_launcher) {
   p.Button("  Load state", menu::kLoadState, true)->slot_info = true;
   p.Choice("Camera view", "camera_view", {"0", "1", "2"}, {"Standard", "Whole web", "Close-up"});
   p.Button("Music on / off", kToggleMusic);
+  // The original stops pushing at +-40 though rings go up to +-112 (t2k.cpp BeforeFrame).
+  p.Choice("Bonus round height", "t2k_bonus_height", {"0", "1"}, {"Original", "Full range"});
   p.Header("CONTROLS");
   p.Choice("Controller", "controller", {"auto"}, {"Any (last used)"})->refresh = pads::FillChoice;
   p.Choice("Stick mode", "stick_mode", {"lr", "aim"}, {"Left / right", "Aim (point at lane)"});
@@ -44,6 +49,12 @@ void Install(bool from_launcher) {
   p.Number("Top speed", "aim_max_speed", 0.2, 1.2, 0.05, "%.2f", 0.2)->when = aim;
   p.Number("Closing speed", "aim_gain", 0.1, 1.0, 0.05, "%.2f", 0.1)->when = aim;
   p.Number("Push needed to aim", "aim_threshold", 0.3, 0.9, 0.05, "%.2f", 0.3)->when = aim;
+  p.Sub("");
+  // A USB spinner / trackball / mouse (or a Deck trackpad as mouse) turns the claw, with the pad (t2k.cpp g_mouse).
+  // Mouse buttons: left fire, right jump, middle Superzapper.
+  p.Number("Spinner / mouse (0 = off)", "t2k_mouse", 0, 5, 0.05, "%.2fx", 1);
+  auto mouse_on = [] { return settings::Num("t2k_mouse", 1) > 0; };
+  p.Choice("  Spinner direction", "t2k_mouse_reverse", {"0", "1"}, {"Normal", "Reversed"})->when = mouse_on;
   p.Binds();
   p.Header("PICTURE");
   p.Button("Fullscreen", menu::kToggleFullscreen);
@@ -58,7 +69,7 @@ void Install(bool from_launcher) {
            {"Sharp pixels", "Smoothed (xBR)", "Soft (bilinear)"})->when = rem;
   p.Sub("Fine-tune look");
   p.Number("Particle size (x original)", "remaster_particle_size", 0.5, 3.0, 0.1, "%.1f", 1.4)->when = rem;
-  p.Number("Enemy spawn dots (x size)", "remaster_spawn_size", 0.5, 3.0, 0.1, "%.1f", 1.3)->when = rem;
+  p.Number("Enemy spawn dots (x size)", "remaster_spawn_size", 0.5, 3.0, 0.1, "%.1f", 2.5)->when = rem;
   p.Number("Lightning width (0 = original)", "remaster_bolt_width", 0.0, 5.0, 0.25, "%.2f", 2.0)->when = rem;
   p.Choice("Lightning glow", "remaster_bolt_glow", {"1", "0"}, {"On", "Off"})->when = rem;
   p.Number("Enemy bullet glow (0 = off)", "remaster_shot_glow", 0.0, 3.0, 0.1, "%.1f", 0.5)->when = rem;

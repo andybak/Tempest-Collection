@@ -5,7 +5,7 @@ add_executable(t3k WIN32 src/t3k_main.cpp
   src/t3k_runtime/native_renderer_bridge.cpp src/t3k_runtime/disc_image.cpp
   src/t3k_runtime/stb_vorbis.c
   src/t3k_native.cpp src/t3k_scores.cpp src/t3k_menu.cpp
-  src/volume.cpp src/runlog.cpp src/settings.cpp src/menu.cpp src/pixfont.cpp
+  src/volume.cpp src/audio_pace.cpp src/runlog.cpp src/settings.cpp src/menu.cpp src/pixfont.cpp
   src/controls.cpp src/pads.cpp src/crt.cpp src/crt_menu.cpp res/t2k.rc)
 target_compile_definitions(t3k PRIVATE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
 target_link_libraries(t3k PRIVATE SDL3::SDL3-static)
@@ -53,6 +53,10 @@ if(BUILD_TESTING)
   target_compile_definitions(t3k_controls_test PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
   target_link_libraries(t3k_controls_test PRIVATE SDL3::SDL3-static)
   add_test(NAME t3k_controls COMMAND t3k_controls_test)
+  add_executable(t3k_disc_warm_test tests/t3k_disc_warm.cpp src/t3k_runtime/disc_image.cpp src/t3k_runtime/stb_vorbis.c)
+  target_include_directories(t3k_disc_warm_test PRIVATE src)
+  target_compile_definitions(t3k_disc_warm_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+  add_test(NAME t3k_disc_warm COMMAND t3k_disc_warm_test)
 endif()
 
 # The legacy cache name is retained for existing build configurations.

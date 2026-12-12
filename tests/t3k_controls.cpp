@@ -78,7 +78,7 @@ int main(){
       require(pic.glyphs[0].x==32-margin&&pic.glyphs[0].w==16&&pic.glyphs[0].h==20,"score keeps edge inset and scale at 4:3, 16:9 and 21:9");
     }
     settings::Set("widescreen","0");require(native_aspect_choice()=="4:3","old original-aspect preference is retained");
-    settings::Set("widescreen","1");require(native_aspect_choice()=="16:9","old wide preference maps to 16:9");
+    settings::Set("widescreen","1");require(native_aspect_choice()=="auto","old wide preference maps to Auto (the default since v1.4.2)");
     settings::Set("native_aspect","21:9");require(native_aspect_choice()=="21:9","explicit aspect overrides old toggle");
     for(auto size:{std::pair{720.f,540.f},std::pair{960.f,540.f},std::pair{1260.f,540.f}})
       for(float ratio:{4.f/3,16.f/9,21.f/9}){auto r=native_aspect_fit(size.first,size.second,ratio);

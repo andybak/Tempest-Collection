@@ -7,6 +7,7 @@ namespace t2k {
 struct Pad {
   float lx = 0, ly = 0;   // left stick, -1..1 (y down)
   bool dpad_lr = false;   // a physical d-pad left/right is held: the game's own pad handling takes over
+  float mouse_dx = 0;     // relative mouse / spinner X counts since the last frame (settings t2k_mouse, t2k_mouse_reverse)
 };
 
 // Verifies the ROM in memory is the known Tempest 2000 and installs the claw hook. Call after host::Load.

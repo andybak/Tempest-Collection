@@ -30,6 +30,8 @@ Nav g_prev;
 int g_repeat_dir = 0;      // -1 left / +1 right / -2 up / +2 down
 uint64_t g_repeat_at = 0;
 int g_capture = 0;                    // the function waiting for a button (0 = none)
+bool g_key_capture = false;           // a keyboard row waiting for a key (g_key_fn: function, or -1 - direction)
+int g_key_fn = 0;
 int g_reset_armed = -1;               // the ResetAll item waiting for its second A (-1 = none)
 int g_reset_done = -1;                // the ResetAll item just used ("Done" until the selection moves)
 std::string g_toast;
@@ -82,6 +84,10 @@ std::string ValueText(const Item& i) {
     return buf;
   }
   if (i.kind == Kind::Bind) return g_capture == i.fn ? "press a button..." : controls::ButtonsFor(i.fn);
+  if (i.kind == Kind::KeyBind) {
+    if (g_key_capture && g_key_fn == i.fn) return "press a key...";
+    return i.fn > 0 ? controls::KeysFor(i.fn) : controls::DirKeysFor(-1 - i.fn);
+  }
   if (i.kind == Kind::Text) {
     if (g_edit != int(&i - g_items.data())) {
       const std::string v = settings::Str(i.key, i.def_value);
@@ -240,6 +246,25 @@ void Page::Binds(const std::string& label) {
   r.kind = Kind::ResetBinds;
   r.label = "Reset buttons to defaults";
   items.push_back(std::move(r));
+  Sub("Keyboard");
+  for (int d = 0; d < controls::kDirCount; ++d) {
+    Item i;
+    i.kind = Kind::KeyBind;
+    i.label = controls::DirName(d);
+    i.fn = -1 - d;
+    items.push_back(std::move(i));
+  }
+  for (int f = 1; f < controls::FnCount(); ++f) {
+    Item i;
+    i.kind = Kind::KeyBind;
+    i.label = controls::FnName(f);
+    i.fn = f;
+    items.push_back(std::move(i));
+  }
+  Item k;
+  k.kind = Kind::ResetKeys;
+  k.label = "Reset keys to defaults";
+  items.push_back(std::move(k));
 }
 
 void Page::ResetAll() {
@@ -315,8 +340,15 @@ void Open(bool expand_all) {
   g_prev = Nav{true, true, true, true, true, true, true, true};  // ignore buttons already held
   g_repeat_dir = 0;
   g_capture = 0;
+  g_key_capture = false;
   g_reset_armed = g_reset_done = -1;
   EndEdit();
+  // Tests: MENU_HOME=1 - every opening starts at the top with the sections closed (scripted presses that open the
+  // menu more than once in a run).
+  if (std::getenv("MENU_HOME")) {
+    g_open_sections.assign(g_items.size(), false);
+    g_sel = 0;
+  }
   // Tests: MENU_SELECT=N starts with the selection N rows down (screenshots of a selected value).
   if (const char* e = std::getenv("MENU_SELECT"))
     for (int k = std::atoi(e); k > 0; --k) Move(g_items, 1);
@@ -338,6 +370,7 @@ void Close() {
   if (g_open) g_changed_at = SDL_GetTicksNS();
   g_open = false;
   g_capture = 0;
+  g_key_capture = false;
   EndEdit();
 }
 
@@ -422,6 +455,14 @@ int Update(const Nav& nav, uint64_t now) {
   Nav p = g_prev;
   g_prev = nav;
 
+  if (g_key_capture) {             // waiting for a key to bind (Esc / Back cancels)
+    if (nav.cancel && !p.cancel) g_key_capture = false;
+    else if (SDL_Scancode k = controls::NewKey(); k != SDL_SCANCODE_UNKNOWN) {
+      controls::AssignKey(g_key_fn, k);
+      g_key_capture = false;
+    }
+    return kNone;
+  }
   if (g_capture != 0) {            // waiting for a button to bind
     if (nav.cancel && !p.cancel) g_capture = 0;
     else if (nav.new_button >= 0) {
@@ -439,6 +480,13 @@ int Update(const Nav& nav, uint64_t now) {
     if (Folds(it)) { g_open_sections[g_sel] = !g_open_sections[g_sel]; return kNone; }
     if (it.kind == Kind::Bind) { g_capture = it.fn; return kNone; }
     if (it.kind == Kind::ResetBinds) { controls::ResetDefaults(); return kNone; }
+    if (it.kind == Kind::KeyBind) {
+      controls::NewKey();   // (keys already down, the Enter that chose the row among them, don't count)
+      g_key_capture = true;
+      g_key_fn = it.fn;
+      return kNone;
+    }
+    if (it.kind == Kind::ResetKeys) { controls::ResetKeys(); return kNone; }
     if (it.kind == Kind::ResetAll) {
       if (g_reset_armed != g_sel) { g_reset_armed = g_sel; g_reset_done = -1; return kNone; }
       for (Item& i : g_items) {
@@ -583,6 +631,11 @@ void Draw(SDL_Renderer* ren, int w, int h) {
       ? "Up / Down change the letter, Left / Right move, Y deletes - or type. A / Enter saves, B / Esc cancels."
       : sel_kind == Kind::Text
       ? "A: change it (pad or keyboard). B / Back closes."
+      : g_key_capture
+      ? "Press the key to bind (Esc / Back cancels). A bound key pressed again is removed."
+      : sel_kind == Kind::KeyBind
+      ? "A / Enter, then press a key to bind it to this (pressing a bound one again removes it). Arrows, Enter and Esc "
+        "always work in this menu."
       : g_capture != 0
       ? "Press the button to bind (Back cancels). A bound button pressed again is removed."
       : sel_kind == Kind::Bind

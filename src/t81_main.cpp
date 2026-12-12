@@ -97,6 +97,7 @@ mame_mouse_enable = enabled
 struct Shot { int frame; std::string path; };
 struct Press { int frame; int btn; int len; };
 struct Spin { int frame; float x; int len; };
+struct MouseMove { int frame; int dx; int len; };   // (test: --mouse)
 
 int BtnByName(const std::string& n) {
   static const char* names[] = {"b", "y", "select", "start", "up", "down", "left", "right",
@@ -206,6 +207,9 @@ std::string FindRomset(const std::string& given) {
   return {};
 }
 
+// +1 or -1: the spinner's sign for the game's current screen (see SpinDelta).
+int PlayFlip();
+
 // The spinner: relative movement a frame from the stick (with a curve, so small pushes are fine control) and the
 // d-pad / arrow keys (full speed). 4.8 units a frame at speed 1 and full push (the owner's pick: the first default
 // of 12 was far too quick). The fraction carries over between frames, so slow turns still move.
@@ -219,19 +223,47 @@ int SpinDelta(float stick_x, bool left, bool right) {
   const double want = x * 4.8 * settings::Num("spinner_speed", 1.0) + carry;
   const int d = int(want);   // toward zero; the rest waits for the next frame
   carry = want - d;
-  return d;
+  return d * PlayFlip();
+}
+
+// A real mouse / USB spinner (they show up as mice; 2026-12-07, owner: "mouse / spinner controls for Tempest and
+// Tubes", as T2K's): relative X counts x 1/4 unit x setting t81_mouse (0 = off) - measured: 16 units = 1 lane (RAM
+// 0x200 = the claw's lane, CURSL1), so 64 counts a lane at 1, T2K's rate. "Spinner direction" t81_mouse_reverse.
+// Turned by PlayFlip as the stick, so right goes right. The game reads a 4-BIT spinner counter (the difference mod 16
+// a frame: measured, 16 units in one frame moved nothing, 160 moved one lane), so the counts go into travel still to
+// do (capped at 3 lanes, 48 units) and at most `budget` units a frame are spent (the caller keeps stick + mouse <= 7).
+int MouseSpin(float counts, int budget) {
+  static double travel = 0;
+  const double sens = std::clamp(settings::Num("t81_mouse", 1.0), 0.0, 5.0);
+  if (sens <= 0) { travel = 0; return 0; }
+  travel += counts * 0.25 * sens * (settings::Num("t81_mouse_reverse", 0) != 0 ? -1 : 1);
+  travel = std::clamp(travel, -48.0, 48.0);
+  const int d = int(std::clamp(travel, -double(budget), double(budget)));   // (toward zero: the fraction waits)
+  travel -= d;
+  return d * PlayFlip();
+}
+// Stick + mouse for one frame, never more than 7 units (the counter's limit).
+int SpinFrame(float stick_x, bool left, bool right, float counts) {
+  const int s = std::clamp(SpinDelta(stick_x, left, right), -7, 7);   // (spinner speed past ~1.45 would wrap)
+  return s + MouseSpin(counts, 7 - std::abs(s));
+}
+
+int PlayFlip() {
+  // Negated in play: a positive mouse x turns MAME's Tempest claw clockwise, so right went left along the near rim
+  // (owner, 2026-12-03: "left is right"). Now right = counterclockwise = rightwards at the bottom of the web, as in
+  // T2K. Not on the game's own choosing screens, where clockwise = right already (owner, 2026-12-04: the reversal had
+  // reversed "the menu"): QSTATE (RAM 0x0000; Atari's ALCOMN.MAC) CREQRAT 0x16 = RATE YOURSELF, CGETINI 0x12 = the
+  // high-score initials.
+  using RamFn = const uint8_t* (*)(uint32_t);   // (our MAME core patch: the main CPU's memory)
+  const auto ram = reinterpret_cast<RamFn>(lr::CoreProc("llama_mame_ram"));   // (each time: a version change reloads)
+  const uint8_t* qstate = ram ? ram(0x0000) : nullptr;
+  if (qstate && (*qstate == 0x16 || *qstate == 0x12)) return 1;
+  return -1;
 }
 
 uint16_t ReadPad(SDL_Gamepad* pad, const bool* keys) {
-  uint16_t b = t81_menu::PadButtons(controls::Held(pad));
-  auto set = [&](int bit, bool on) { if (on) b |= uint16_t(1u << bit); };
-  if (keys) {
-    set(lr::B, keys[SDL_SCANCODE_Z]);
-    set(lr::A, keys[SDL_SCANCODE_X]);
-    set(lr::SELECT, keys[SDL_SCANCODE_5]);
-    set(lr::START, keys[SDL_SCANCODE_1]);
-  }
-  return b;
+  (void)keys;   // (keys: bound in the menu, controls::Held reports them)
+  return t81_menu::PadButtons(controls::Held(pad));
 }
 
 fs::path StatePath(const fs::path& dir) {   // per version: t81_slot1.state (the main set), t81_temptube_slot1.state
@@ -276,6 +308,7 @@ int main(int argc, char** argv) {
   std::vector<Shot> shots, savestates, loadstates, frameshots;
   std::vector<Press> presses;
   std::vector<Spin> spins;
+  std::vector<MouseMove> mouse_moves;
   std::vector<std::pair<std::string, std::string>> opts, sets;
   int linedump0 = -1, linedump1 = -1, linedump_step = 1, autoplay = -1;
   std::string linedump;
@@ -317,6 +350,10 @@ int main(int argc, char** argv) {
       Spin s{0, 0.f, 6};
       std::sscanf(val("--spin=").c_str(), "%d:%f:%d", &s.frame, &s.x, &s.len);
       spins.push_back(s);
+    } else if (a.rfind("--mouse=", 0) == 0) {   // test: --mouse=F:dx[:len] = mouse counts a frame
+      MouseMove m{0, 0, 1};
+      std::sscanf(val("--mouse=").c_str(), "%d:%d:%d", &m.frame, &m.dx, &m.len);
+      mouse_moves.push_back(m);
     } else if (a.rfind("--press=", 0) == 0) {
       auto v = val("--press=");
       auto c1 = v.find(':'), c2 = v.find(':', c1 + 1);
@@ -421,10 +458,23 @@ int main(int argc, char** argv) {
       for (auto& s : spins)
         if (f >= s.frame && f < s.frame + s.len) sx = s.x;
       if (autoplay >= 0 && f >= autoplay) sx = (f / 90) % 2 ? 0.7f : -0.7f;   // sweep the rim both ways
-      lr::SetMouse(SpinDelta(sx, false, false), 0);
+      float counts = 0;
+      for (auto& m : mouse_moves)
+        if (f >= m.frame && f < m.frame + m.len) counts += float(m.dx);
+      lr::SetMouse(SpinFrame(sx, false, false, counts), 0);
       for (auto& s : loadstates)
         if (s.frame == f && !LoadStateFile(s.path)) std::fprintf(stderr, "loadstate %s failed\n", s.path.c_str());
       lr::RunFrame();
+      if (static const char* rd = std::getenv("T81_RAMDUMP"); rd && f % std::max(1, std::atoi(rd)) == 0) {   // (research)
+        using RamFn = const uint8_t* (*)(uint32_t);   // (our core patch: the main CPU's memory)
+        auto rf = reinterpret_cast<RamFn>(lr::CoreProc("llama_mame_ram"));
+        const uint8_t* ram = rf ? rf(0) : nullptr;
+        const size_t n = ram ? 0x800 : 0;
+        std::fprintf(stderr, "ram f%d size %zu:", f, n);
+        const size_t shown = std::getenv("T81_RAMFULL") ? n : 32;   // (T81_RAMFULL=1: all 2 KB)
+        for (size_t i = 0; ram && i < shown && i < n; ++i) std::fprintf(stderr, " %02x", ram[i]);
+        std::fprintf(stderr, "\n");
+      }
       auto& au = lr::Audio();
       if (!wav.empty()) wav_samples.insert(wav_samples.end(), au.begin(), au.end());
       au.clear();
@@ -562,14 +612,33 @@ int main(int argc, char** argv) {
       while (now >= next && todo < 4) { next += uint64_t(frame_ns); ++todo; }
       if (now > next + uint64_t(frame_ns * 8)) next = now;
     }
+    // Mouse / spinner: relative X gathered across presents, handed to the first frame emulated; buttons held on every
+    // frame (left = fire, right = Superzapper). Relative mode (cursor caught) while it is on and the menu is closed.
+    static float mouse_dx = 0;
+    float mx = 0, my = 0;
+    const SDL_MouseButtonFlags mouse_buttons = SDL_GetRelativeMouseState(&mx, &my);
+    const bool mouse_on = settings::Num("t81_mouse", 1) > 0 && !menu::IsOpen();
+    SDL_SetWindowRelativeMouseMode(win, mouse_on);
+    mouse_dx = mouse_on ? mouse_dx + mx : 0;
     for (int k = 0; k < todo; ++k) {
       const bool* keys = SDL_GetKeyboardState(nullptr);
-      lr::SetButtons(ReadPad(pad, keys) | scripted(frame));
+      uint16_t mouse_b = 0;
+      if (mouse_on) {
+        if (mouse_buttons & SDL_BUTTON_LMASK) mouse_b |= uint16_t(1u << lr::B);   // fire
+        if (mouse_buttons & SDL_BUTTON_RMASK) mouse_b |= uint16_t(1u << lr::A);   // Superzapper
+      }
+      float counts = 0;
+      if (k == 0) { counts = mouse_dx; mouse_dx = 0; }
+      for (auto& m : mouse_moves)   // test: --mouse=F:dx[:len] (counts a frame)
+        if (frame >= m.frame && frame < m.frame + m.len) counts += float(m.dx);
+      lr::SetButtons(ReadPad(pad, keys) | scripted(frame) | mouse_b);
       float sx = pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.f : 0.f;
       if (autoplay >= 0 && frame >= autoplay) sx = (frame / 90) % 2 ? 0.7f : -0.7f;
-      const bool left = keys[SDL_SCANCODE_LEFT] || (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT));
-      const bool right = keys[SDL_SCANCODE_RIGHT] || (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT));
-      lr::SetMouse(SpinDelta(std::clamp(sx, -1.f, 1.f), left, right), 0);
+      const bool left = controls::DirHeld(controls::kLeft) ||
+                        (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT));
+      const bool right = controls::DirHeld(controls::kRight) ||
+                         (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT));
+      lr::SetMouse(SpinFrame(std::clamp(sx, -1.f, 1.f), left, right, counts), 0);
       for (auto& s : loadstates)
         if (s.frame == frame && !LoadStateFile(s.path)) std::fprintf(stderr, "loadstate %s failed\n", s.path.c_str());
       lr::RunFrame();

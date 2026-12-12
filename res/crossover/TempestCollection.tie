@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CrossTie profile for CodeWeavers CrossOver (macOS / Linux). Packaged into the release as
+  "Install in CrossOver.tie". Double-clicking it makes a win10_64 bottle, copies the unzipped collection folder
+  (the one this file sits in, with any game files already in game\) into C:\Tempest Collection, and adds a Start
+  Menu shortcut, which CrossOver lists as the bottle's launcher. Not %ProgramFiles%: CrossOver expands it to
+  Program Files (x86). Pattern from CrossOver's own database (portable zip apps: :stop: +
+  filestocopy + lnkfile). The appid is ours, outside CodeWeavers' com.codeweavers.c4.N range: keep it unchanged.
+-->
+<c4p>
+  <applications>
+    <app appid="com.github.jedeyesniv-art.tempest-collection">
+      <cxversion product="cxoffice">24.0</cxversion>
+      <name>Tempest Collection</name>
+      <name lang="en">Tempest Collection</name>
+      <appprofile>
+        <description>Tempest, Tempest 2000, Tempest 3000, Space Giraffe, Tempest 4000 and TxK in one launcher. Bring your own game files.</description>
+        <description lang="en">Tempest, Tempest 2000, Tempest 3000, Space Giraffe, Tempest 4000 and TxK in one launcher. Bring your own game files.</description>
+        <category>Games/Action Games</category>
+        <flag>application</flag>
+        <installedfileglob>%SystemDrive%/Tempest Collection/TempestCollection.exe</installedfileglob>
+        <bottletemplate>win10_64</bottletemplate>
+        <downloadpageurl>https://github.com/jedeyesniv-art/Tempest-Collection/releases/latest</downloadpageurl>
+      </appprofile>
+      <installprofile>
+        <installnotes>When CrossOver asks for the installer, choose the unzipped TempestCollection folder (the one this file came from). Put your game files in its game folder first, or add them later with the bottle's "Open C: Drive" (Tempest Collection/game).</installnotes>
+        <installerglob>:stop:</installerglob>
+        <filestocopy>
+          <glob>*</glob>
+          <dst>%SystemDrive%/Tempest Collection/</dst>
+        </filestocopy>
+        <lnkfile>
+          <shortcut>%StartMenu%/Tempest Collection</shortcut>
+          <target>%SystemDrive%/Tempest Collection/TempestCollection.exe</target>
+          <workdir>%SystemDrive%/Tempest Collection/</workdir>
+        </lnkfile>
+      </installprofile>
+    </app>
+  </applications>
+</c4p>

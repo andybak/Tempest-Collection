@@ -17,5 +17,7 @@ SDL_Gamepad* Current();
 // The menu's "Controller" choice: Any (last used) + every connected controller by name (and the saved one when it
 // is not connected). Its menu::Item::refresh.
 void FillChoice(menu::Item& item);
+// Another open controller than primary (native T2K's second Jaguar port), or null.
+SDL_Gamepad* Other(SDL_Gamepad* primary);
 
 }  // namespace pads

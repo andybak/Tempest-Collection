@@ -32,7 +32,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
   target_compile_options(vj_libchdr PRIVATE -w)
 endif()
 
-add_executable(t2k WIN32 src/main.cpp src/host.cpp src/settings.cpp src/volume.cpp src/runlog.cpp src/t2k.cpp src/menu.cpp src/pixfont.cpp src/t2k_menu.cpp src/controls.cpp src/pads.cpp src/traps.cpp src/gpulog.cpp src/jagsurvey.cpp src/remaster.cpp src/perf.cpp src/xbr.cpp src/crt.cpp src/crt_menu.cpp src/t2k_native/collie.cpp src/t2k_native/flipper.cpp src/t2k_native/oracle.cpp res/t2k.rc)
+add_executable(t2k WIN32 src/main.cpp src/host.cpp src/settings.cpp src/volume.cpp src/audio_pace.cpp src/runlog.cpp src/t2k.cpp src/menu.cpp src/pixfont.cpp src/t2k_menu.cpp src/controls.cpp src/pads.cpp src/traps.cpp src/gpulog.cpp src/jagsurvey.cpp src/remaster.cpp src/perf.cpp src/xbr.cpp src/crt.cpp src/crt_menu.cpp src/t2k_native/collie.cpp src/t2k_native/flipper.cpp src/t2k_native/oracle.cpp res/t2k.rc)
 target_link_libraries(t2k PRIVATE vj_core SDL3::SDL3-static)
 target_sources(t2k PRIVATE src/t2k_vr.cpp)
 include(cmake/TempestOpenXR.cmake)
@@ -78,3 +78,5 @@ add_custom_target(t81_runtime ALL
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/third_party/mame-libretro/tempest_libretro.dll"
           "${CMAKE_BINARY_DIR}"
   DEPENDS t81)
+
+include(cmake/Tempest2kNative.cmake)

@@ -9,10 +9,10 @@ namespace tempest_native {
 struct TimingField {const char* label;const char* key;unsigned initial;};
 // One table owns defaults, menu rows, snapshots and restart comparison.
 inline constexpr std::array<TimingField,17> timingFields{{
- {"Gameplay","native_gameplay_speed",22},
+ {"Gameplay","native_gameplay_speed",20},   // (owner 2026-12-12: 20, was 22)
  {"Menus / level select","native_menu_speed",24},
  {"Opening title","native_opening_speed",24},
- {"Level-end travel","native_travel_speed",22},
+ {"Level-end travel","native_travel_speed",20},   // (owner 2026-12-12: 20, was 22)
  {"Level clear","native_clear_speed",48},
  {"Bonus sequence","native_bonus_speed",36},
  {"Death","native_death_speed",24},

@@ -2,6 +2,7 @@
 #include "disc_image.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,11 @@ constexpr char kMagic[8] = {'L', 'L', 'N', 'U', 'O', 'N', 'Z', '1'};
 constexpr uint32_t kSector = 2048;
 constexpr uint32_t kFramesPerSector = kSector / 4; // 16-bit stereo
 constexpr int kMaxOpenDecoders = 2;
+// The warm start (2026-12-06; NOTES.md "T3K level-start sound gap"): the game starts a track with one 2048-sector read
+// (1048576 frames, ~33 s); decoding it on the caller took 33-41 ms and left the sound device dry at every level start.
+// A background thread decodes each music segment's opening read at startup (~4 MB a track, ~76 MB for T3K's 19), so a
+// track start is a copy. NUZ_NO_WARM=1 = the old way (test).
+constexpr uint32_t kWarmFrames = 2048 * kFramesPerSector;
 
 uint32_t rd32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 uint64_t rd64(const uint8_t* p) { return rd32(p) | ((uint64_t)rd32(p + 4) << 32); }
@@ -38,6 +44,10 @@ struct DiscImage::Segment {
   stb_vorbis* v = nullptr;
   uint64_t cursor = 0;   // next frame the decoder will produce
   uint64_t lastUse = 0;
+  // the warm start: frames [0, warmFrames) decoded ahead (big-endian, as read), valid once warmReady
+  std::vector<uint8_t> warm;
+  uint32_t warmFrames = 0;
+  std::atomic<bool> warmReady{false};
 
   void closeDecoder() {
     if (v) stb_vorbis_close(v);
@@ -103,6 +113,7 @@ bool DiscImage::open(const char* p) {
     }
     nuz = true;
     totalBytes = (uint64_t)sectors * kSector;
+    if (!getenv("NUZ_NO_WARM")) startWarm();
   } else {
     nuz = false;
     DI_FSEEK(fp, 0);
@@ -118,6 +129,9 @@ bool DiscImage::open(const char* p) {
 }
 
 void DiscImage::close() {
+  warmStop = true;
+  if (warmer.joinable()) warmer.join();
+  warmStop = false;
   waitPrefetch();
   pfSeg = nullptr;
   segs.clear();
@@ -169,6 +183,56 @@ size_t DiscImage::readSegment(Segment& s, uint64_t off, uint8_t* out, size_t len
   return len;
 }
 
+// Decodes each vorbis segment's opening read on a background thread, with its own file and decoder, exactly as
+// decodeDirect would from a fresh decoder (the same calls in the same order: the same bytes).
+void DiscImage::startWarm() {
+  std::vector<Segment*> todo;
+  for (auto& x : segs)
+    if (x->kind == 1) todo.push_back(x.get());
+  if (todo.empty()) return;
+  const std::string file = path;
+  warmer = std::thread([this, todo, file] {
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t bytes = 0;
+    for (Segment* s : todo) {
+      if (warmStop) return;
+      FILE* f = fopen(file.c_str(), "rb");
+      if (!f) return;
+      DI_FSEEK(f, s->offset);
+      int err = 0;
+      stb_vorbis* v = stb_vorbis_open_file_section(f, 0, &err, nullptr, (unsigned)s->size);
+      if (!v) {
+        fclose(f);
+        continue;
+      }
+      const uint32_t frames = (uint32_t)std::min<uint64_t>(kWarmFrames, (uint64_t)s->count * kFramesPerSector);
+      std::vector<uint8_t> buf((size_t)frames * 4);
+      short* pcm = reinterpret_cast<short*>(buf.data());
+      uint32_t got = 0;
+      while (got < frames && !warmStop) {
+        const int n = stb_vorbis_get_samples_short_interleaved(v, 2, pcm + (size_t)got * 2, (int)(frames - got) * 2);
+        if (n <= 0) break;
+        got += (uint32_t)n;
+      }
+      stb_vorbis_close(v);
+      fclose(f);
+      if (warmStop) return;
+      if (got < frames) memset(pcm + (size_t)got * 2, 0, (size_t)(frames - got) * 4);
+      for (uint32_t i = 0; i < frames * 2; i++) {
+        const uint16_t x = (uint16_t)pcm[i];
+        pcm[i] = (short)(uint16_t)((x >> 8) | (x << 8));
+      }
+      s->warm = std::move(buf);
+      s->warmFrames = frames;
+      s->warmReady.store(true, std::memory_order_release);
+      bytes += (size_t)frames * 4;
+    }
+    if (LogOn())
+      fprintf(stderr, "NUZ: warm start: %zu tracks, %.1f MB in %.0f ms\n", todo.size(), bytes / 1048576.0,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  });
+}
+
 void DiscImage::waitPrefetch() {
   if (worker.joinable()) worker.join();
 }
@@ -179,8 +243,12 @@ bool DiscImage::decodeFrames(Segment& s, uint64_t frame, uint32_t frames, uint8_
   waitPrefetch(); // the worker may be using a decoder
   bool ok;
   const bool hit = pfSeg == &s && pfOk && pfFrame == frame && frames == pfFrames;
+  const bool warm = !hit && s.warmReady.load(std::memory_order_acquire) && frame + frames <= s.warmFrames;
   if (hit) {
     memcpy(out, pfBuf.data(), (size_t)frames * 4);
+    ok = true;
+  } else if (warm) {
+    memcpy(out, s.warm.data() + (size_t)frame * 4, (size_t)frames * 4);
     ok = true;
   } else {
     ok = decodeDirect(s, frame, frames, out);
@@ -188,7 +256,7 @@ bool DiscImage::decodeFrames(Segment& s, uint64_t frame, uint32_t frames, uint8_
   pfSeg = nullptr;
   if (LogOn())
     fprintf(stderr, "NUZ: read segment @%u frames %llu+%u: %s, %.1f ms on the caller\n", s.first,
-            (unsigned long long)frame, frames, hit ? "prefetched" : "decoded",
+            (unsigned long long)frame, frames, hit ? "prefetched" : warm ? "warm" : "decoded",
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   // decode the next chunk of this track in the background
   const uint64_t next = frame + frames, end = (uint64_t)s.count * kFramesPerSector;
@@ -198,7 +266,16 @@ bool DiscImage::decodeFrames(Segment& s, uint64_t frame, uint32_t frames, uint8_
     pfFrames = (uint32_t)std::min<uint64_t>(kPrefetchFrames, end - next);
     pfOk = false;
     pfBuf.resize((size_t)pfFrames * 4);
-    worker = std::thread([this, &s] { pfOk = decodeDirect(s, pfFrame, pfFrames, pfBuf.data()); });
+    // After a warm copy the segment's decoder is not there yet: decode up to the chunk from the start (not a seek), as
+    // the caller's own decode would have left it - the same bytes as without the warm start.
+    const bool catch_up = warm && !s.v && next > 0;
+    worker = std::thread([this, &s, catch_up, next] {
+      if (catch_up) {
+        std::vector<uint8_t> skip((size_t)next * 4);
+        if (!decodeDirect(s, 0, (uint32_t)next, skip.data())) { pfOk = false; return; }
+      }
+      pfOk = decodeDirect(s, pfFrame, pfFrames, pfBuf.data());
+    });
   }
   return ok;
 }
@@ -211,7 +288,7 @@ bool DiscImage::decodeDirect(Segment& s, uint64_t frame, uint32_t frames, uint8_
     // keep only a few decoders open (each holds a file handle and its own buffers)
     int open = 0;
     for (auto& x : segs) open += x->v != nullptr;
-    while (open >= kMaxOpenDecoders) { // (runs on the caller only: a prefetch's decoder is already open)
+    while (open >= kMaxOpenDecoders) { // (the caller, or a warm catch-up on the worker: never both at once)
       Segment* oldest = nullptr;
       for (auto& x : segs)
         if (x->v && (!oldest || x->lastUse < oldest->lastUse)) oldest = x.get();

@@ -1,4 +1,5 @@
 #pragma once
+#include "../audio_pace.h"
 #include <map>
 #include "native_menu_flow.h"
 #include "native_media.h"
@@ -25,15 +26,15 @@ class NativeLiveHost final:public NativeMenuHost {
 public:
     NativeLiveHost(NativeMedia& media,NativeAudioStreamQueue& stream,NativeAudioBackend& audio,SDL_Window* window,SDL_Renderer* renderer,bool check,bool timed=false):
         media_(media),stream_(stream),audio_(audio),window_(window),renderer_(renderer),check_(check),timed_(timed){
-        SDL_AudioSpec spec{SDL_AUDIO_S16,2,32000};device_=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,nullptr,nullptr);
-        if(device_&&!SDL_ResumeAudioStreamDevice(device_))failed_=true;
+        // Sound: a steady cushion for the device (src/audio_pace.h; it starts the device once the cushion is there).
+        device_=audio_pace::Open(32000);
         crt::SetModeDefault(0,1);crt::Init(renderer_);
         epoch_=due_=SDL_GetTicksNS();fineWindowStart_=epoch_;
         if(const char* path=std::getenv("T3K_PROFILE_CSV")){profile_=std::fopen(path,"w");if(!profile_)throw std::runtime_error("Cannot open native profile output");profiling::header(profile_);}
 
         if(const char* path=std::getenv("T3K_BENCH_CSV")){bench_=std::fopen(path,"w");if(bench_)std::fprintf(bench_,"frame,divisions,substep,frame_ms,work_ms,scene_hz,rate,presented\n");}
     }
-    ~NativeLiveHost(){if(profile_)std::fclose(profile_);if(bench_)std::fclose(bench_);if(scene_)SDL_DestroyTexture(scene_);crt::Shutdown();if(device_)SDL_DestroyAudioStream(device_);}
+    ~NativeLiveHost(){if(profile_)std::fclose(profile_);if(bench_)std::fclose(bench_);if(scene_)SDL_DestroyTexture(scene_);crt::Shutdown();if(device_)audio_pace::Close();}
     struct Checkpoint{
         uint64_t frames=0,elapsed=0;
         NativeControllerPort record{};NativeMouseSpinner::Checkpoint mouse{};
@@ -113,7 +114,24 @@ public:
         auto blocks=audio_.take_audio();std::vector<int16_t> pcm;pcm.reserve(blocks.size()*128);
         for(auto& block:blocks)for(auto word:block){pcm.push_back(int16_t(word>>16));pcm.push_back(int16_t(word));}
         if(journal.replaying())return;
-        if((!check_||timed_)&&!pcm.empty())volume::Put(device_,pcm.data(),pcm.size());
+        // The mixer follows the wall clock, so after a freeze (a hitch, a slow disc read) it makes up every missed block
+        // at once: queued whole, that sound would play late by the freeze's length for the rest of the session (a
+        // player's report, 2026-12-05). Normally 35-60 ms are queued; past 100 ms the oldest new audio (the frozen
+        // moment) is dropped down to 40 ms; level-start hitches (music decode, 30-60 ms) would add up otherwise.
+        // 32 kHz stereo s16 = 64 samples per ms.
+        size_t skip=0;
+        if((!check_||timed_)&&!pcm.empty()&&!std::getenv("T3K_AUDIO_NO_TRIM")){
+            size_t queued=size_t((std::max)(0,SDL_GetAudioStreamQueued(device_)))/2,total=queued+pcm.size();
+            if(total>100*64)skip=(std::min)(pcm.size(),(total-40*64)&~size_t(1));
+            if(skip&&std::getenv("T3K_AUDIO_LOG"))std::printf("audio: frame %llu, %.1f ms behind, %.1f ms dropped\n",frames_,total/64.0,skip/64.0);
+        }
+        if((!check_||timed_)&&pcm.size()>skip)audio_pace::Put(pcm.data()+skip,pcm.size()-skip);
+        audio_pace::Tick();
+        // Test switches: T3K_TEST_STALL=<frame>:<ms> freezes once (as a hitch would), T3K_AUDIO_LOG=1 prints the queued audio.
+        {static const char* stall=std::getenv("T3K_TEST_STALL");
+            if(stall&&frames_==std::strtoull(stall,nullptr,10))if(const char* ms=std::strchr(stall,':'))SDL_Delay(uint32_t(std::atoi(ms+1)));
+            static const bool log=std::getenv("T3K_AUDIO_LOG")!=nullptr;
+            if(log&&frames_%60==0)std::printf("audio: frame %llu, %.1f ms queued\n",frames_,SDL_GetAudioStreamQueued(device_)/128.0);}
         for(auto it=collection.screenshots.begin();it!=collection.screenshots.end();){
             if(it->first==frames_){auto* picture=SDL_RenderReadPixels(renderer_,nullptr);if(picture){SDL_SaveBMP(picture,it->second.c_str());SDL_DestroySurface(picture);}it=collection.screenshots.erase(it);}else ++it;
         }
@@ -177,7 +195,7 @@ public:
         int cap=int(settings::Num("resolution",0)),height=cap>0?(std::min)(cap,outH):outH;
         int width=(std::max)(1,int(double(outW)*height/outH));
         if(original){width=360;height=240;}
-        float aspect=original?4.f/3:native_aspect_ratio();
+        float aspect=original?4.f/3:native_aspect_ratio(float(outW),float(outH));
         if(step_.divisions>1&&step_.index&&scene_){width=sceneWidth_;height=sceneHeight_;original=presentationOutput_;aspect=sceneAspect_;}
         sceneAspect_=aspect;
         if(!scene_||sceneWidth_!=width||sceneHeight_!=height){
@@ -416,28 +434,42 @@ private:
         if(mouse!=mouseMode_){mouseMode_=mouse;suppress_=true;mouse_.clear_motion();reseed_=true;}
         double padMouse=mouseMode_?0:(std::clamp)(settings::Num("t3k_pad_mouse",1),0.0,5.0);
         SDL_SetWindowRelativeMouseMode(window_,(mouseMode_||padMouse>0)&&!check_);
-        if(mouseMode_){uint8_t previous=uint8_t(record_.words[2]>>8)&0xFE;if(!sample_sdl_mouse(mouse_,!check_,record_,settings::Num("t3k_input_gain",0.9)))return false;
+        // "Spinner direction" (2026-12-08, a player: the spinner turned the claw the wrong way): real mouse only.
+        const double mouseSign=settings::Num("t3k_mouse_reverse",0)!=0?-1:1;
+        if(mouseMode_){uint8_t previous=uint8_t(record_.words[2]>>8)&0xFE;if(!sample_sdl_mouse(mouse_,!check_,record_,settings::Num("t3k_input_gain",0.9),mouseSign))return false;
             // Relative host motion already has an unambiguous direction. Seed
             // the hardware decoder's direction latch to avoid its zero-history
             // wrap quirk; gameplay still uses its original sensitivity/clamp.
             mouseDelta_=native_relative_direction(previous,uint8_t(record_.words[2]>>8));
             if(check_){if(auto it=motion_.find(script_frame());it!=motion_.end()&&(!collection.sceneHz||step_.index==0))mouse_.add_motion(it->second);if(combatPattern_&&step_.divisions>1)mouse_.add_motion(fineFrames_%1800<900?2:-2);mouse_.add_motion(scripted_mouse());record_=mouse_.sample({true});mouseDelta_=native_relative_direction(previous,uint8_t(record_.words[2]>>8));}
-            const bool* keys=SDL_GetKeyboardState(nullptr);uint32_t buttons=record_.words[1]>>16;
-            if(keys[SDL_SCANCODE_RETURN])buttons|=0x2000;
-            if(keys[SDL_SCANCODE_UP])buttons|=0x200;if(keys[SDL_SCANCODE_DOWN])buttons|=0x800;
-            if(keys[SDL_SCANCODE_LEFT])buttons|=0x400;if(keys[SDL_SCANCODE_RIGHT])buttons|=0x100;
+            uint32_t buttons=record_.words[1]>>16;
+            // Keyboard: the keys bound in the menu (controls::; the function keys come with Held below).
+            if(controls::DirHeld(controls::kUp))buttons|=0x200;if(controls::DirHeld(controls::kDown))buttons|=0x800;
+            if(controls::DirHeld(controls::kLeft))buttons|=0x400;if(controls::DirHeld(controls::kRight))buttons|=0x100;
+            buttons|=t3k_menu::NuonButtons(controls::Held(nullptr));
+            // The pad's buttons as bound in the menu, and its d-pad, with the mouse (2026-12-03, owner: in mouse
+            // mode only Back worked). Same bits as pad mode; the claw stays on the mouse (the stick is not used).
+            if(pad_){buttons|=t3k_menu::NuonButtons(controls::Held(pad_));
+                if(SDL_GetGamepadButton(pad_,SDL_GAMEPAD_BUTTON_DPAD_UP))buttons|=0x200;if(SDL_GetGamepadButton(pad_,SDL_GAMEPAD_BUTTON_DPAD_DOWN))buttons|=0x800;
+                if(SDL_GetGamepadButton(pad_,SDL_GAMEPAD_BUTTON_DPAD_LEFT))buttons|=0x400;if(SDL_GetGamepadButton(pad_,SDL_GAMEPAD_BUTTON_DPAD_RIGHT))buttons|=0x100;}
             record_.words[1]=(record_.words[1]&65535)|(buttons<<16);
         }else {
             // Preserve native signed analog axes and keyboard / d-pad (Back opens the collection menu; the Nuon
             // button is a bindable one, LB by default). The collection remaps only its eleven bindable buttons.
-            auto keyboard=native_pad_record(sample_sdl_pad(nullptr,SDL_GetKeyboardState(nullptr)));
+            // Keyboard: movement keys as the d-pad; the function keys come with controls::Held below (bound in the menu).
+            NativePadSample keyMove{};keyMove.connected=true;
+            if(controls::DirHeld(controls::kUp))keyMove.held|=pad_button(PadButton::up);
+            if(controls::DirHeld(controls::kDown))keyMove.held|=pad_button(PadButton::down);
+            if(controls::DirHeld(controls::kLeft))keyMove.held|=pad_button(PadButton::left);
+            if(controls::DirHeld(controls::kRight))keyMove.held|=pad_button(PadButton::right);
+            auto keyboard=native_pad_record(keyMove);
             auto input=sample_sdl_pad(pad_);input.held&=pad_button(PadButton::up)|pad_button(PadButton::down)|pad_button(PadButton::left)|pad_button(PadButton::right);
             input.leftX=shape_stick_axis(input.leftX,settings::Num("t3k_stick_curve",2.5),settings::Num("t3k_input_gain",0.9));
             input.leftY=shape_stick_axis(input.leftY,settings::Num("t3k_stick_curve",2.5),settings::Num("t3k_input_gain",0.9));
             input.connected=true;record_=native_pad_record(input);
             record_.words[1]|=keyboard.words[1]|uint32_t(t3k_menu::NuonButtons(controls::Held(pad_)))<<16;
             float mx=0,my=0;SDL_MouseButtonFlags mb=SDL_GetRelativeMouseState(&mx,&my); // drained every frame
-            if(padMouse>0&&!check_){padMouse_+=double(mx)*padMouse;
+            if(padMouse>0&&!check_){padMouse_+=double(mx)*padMouse*mouseSign;
                 record_.words[1]|=uint32_t((mb&SDL_BUTTON_LMASK?0x4000:0)|(mb&SDL_BUTTON_RMASK?0x1000:0)|(mb&SDL_BUTTON_MMASK?8:0))<<16;}
             if(check_)padMouse_+=scripted_mouse()*padMouse;
         }
@@ -451,6 +483,10 @@ private:
         if(auto it=scheduled_.find(script_frame());it!=scheduled_.end())record_.words[1]|=uint32_t(it->second)<<16;
         if(auto it=axes_.find(script_frame());it!=axes_.end())record_.words[1]=(record_.words[1]&~0xFF00U)|(uint32_t(uint8_t(it->second))<<8);
         if(check_&&naming_&&script_frame()%4==1)record_.words[1]|=0x40000000;
+        // Test: T3K_HOLD_BUTTONS=<hex>[:picture] holds these game buttons in a check run from that picture on (menus
+        // wait for every button to be released, so start it in play; e.g. 1:3300 with --check-combat).
+        if(check_){static const char* hold=std::getenv("T3K_HOLD_BUTTONS");
+            if(hold){const char* at=std::strchr(hold,':');if(!at||frames_>=std::strtoull(at+1,nullptr,10))record_.words[1]|=uint32_t(std::strtoul(hold,nullptr,16))<<16;}}
         if(suppress_&&check_)suppress_=false;   // scripted input is not a held physical button (and save/load continuity tests need it)
         if(suppress_){bool held=(record_.words[1]>>16)!=0;record_.words[1]=0;mouseDelta_=0;suppress_=held;}
         return true;

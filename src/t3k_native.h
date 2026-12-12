@@ -164,6 +164,8 @@ SDL_Renderer* CreateRenderer(SDL_Window* window);
 // hardware (its fades and clipping), converted to RGB for the window. False = not available (no GPU renderer /
 // T3K_NATIVE_RGB set): the RGB path.
 bool InitPipeline(SDL_Renderer* ren);
+// Why CreateRenderer / InitPipeline fell short (start-up failure messages).
+const std::string& PipelineFailure();
 void ShutdownPipeline();
 // Sharp vectors: vector items up to max_size game pixels across (text, claw, enemies, HUD) drawn as a thin core
 // (core x the line's width) plus a glow at the original width (x glow); sharp = false: the original look.

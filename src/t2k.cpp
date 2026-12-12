@@ -42,7 +42,9 @@ constexpr uint32_t kSysflags = 0x80B0;  // byte: bit 2 = Beastly mode earned
 constexpr uint32_t kT2kMax = 0xE9EE;    // highest start level reached, Tempest 2000 / Traditional
 constexpr uint32_t kTradMax = 0xE9F2;
 constexpr uint32_t kWarpy = 0xE8C4;     // power-ups still needed to warp; -1 = warp at the end of this level
-constexpr uint32_t kView = 0xE350;      // camera view 0..2 (keypad 1/4/7, 2/5/8, 3/6/9)
+constexpr uint32_t kIyconMax = 0x7D0C;  // iycon+16 / +20: the bonus round's height limits (only it uses iycon)
+constexpr uint32_t kIyconMin = 0x7D10;
+constexpr uint32_t kView = 0xE350;     // camera view 0..2 (keypad 1/4/7, 2/5/8, 3/6/9)
 
 constexpr uint32_t kZ = 0xE9B0;         // "stop whatever you are doing and reset" (checkpause)
 constexpr uint32_t kPawsed = 0xE854;    // game paused
@@ -93,12 +95,21 @@ double g_release_v0 = 0, g_v = 0;
 // aim mode state
 int g_target = -1;
 uint32_t g_target_web = 0;
+// Mouse / spinner (2026-12-06, a player asked for spinner controls; USB spinners are mice). Relative X counts become
+// lanes still to travel (g_mouse; kMouseLanesPerCount x setting t2k_mouse, as T3K's "mouse with the pad"), spent at
+// up to kMouseMaxSpeed lanes a tick through the hook's velocity; while travel is left it overrides the stick (the
+// pad keeps working). AfterFrame takes off what the ticks applied, and drops the rest when the claw did not move
+// (the end of an open web), so turning back answers at once.
+constexpr double kMouseLanesPerCount = 1.0 / 64;
+constexpr double kMouseMaxSpeed = 0.75;
+double g_mouse = 0, g_mouse_v = 0, g_mouse_pos = 0;
 
 struct Saved {
   uint16_t last_ticks;
   int ticks_this_frame, frames_since_tick, dir, held, release_left, target;
   double release_v0, v;
   uint32_t target_web;
+  double mouse, mouse_v, mouse_pos;
   uint8_t port[0x400];   // $DFFC00-$DFFFFF: pause text, stubs, the port (not in the core's save state)
 } g_saved;
 
@@ -287,7 +298,7 @@ bool Install(std::string* err) {
 
 void Mark() {
   g_saved = {g_last_ticks, g_ticks_this_frame, g_frames_since_tick, g_dir, g_held, g_release_left, g_target,
-             g_release_v0, g_v, g_target_web, {}};
+             g_release_v0, g_v, g_target_web, g_mouse, g_mouse_v, g_mouse_pos, {}};
   std::copy(jagMemSpace + 0xDFFC00, jagMemSpace + 0xE00000, g_saved.port);
 }
 
@@ -303,6 +314,9 @@ void Rewind() {
   g_release_v0 = s.release_v0;
   g_v = s.v;
   g_target_web = s.target_web;
+  g_mouse = s.mouse;
+  g_mouse_v = s.mouse_v;
+  g_mouse_pos = s.mouse_pos;
   std::copy(s.port, s.port + 0x400, jagMemSpace + 0xDFFC00);
 }
 
@@ -417,6 +431,12 @@ void BeforeFrame(const Pad& pad) {
   if (settings::Num("cheat_keys", 0) != 0) W16(kChenable, 1);
   if (settings::Num("cheat_inf_zap", 0) != 0) W16(kInfZap, 1);
   if (settings::Num("cheat_beastly", 0) != 0) jagMemSpace[kSysflags] |= 4;
+  // Bonus round height (NOTES.md "T2K bonus round height"): pushing stops at +-40 in the original (iycon limits
+  // +-$1400000, vp_y = v >> 3) while rings go up to +-112; Full range = +-120. Written every frame (static data, the
+  // game never writes it), so turning it off restores the original at once.
+  const int32_t lim = settings::Num("t2k_bonus_height", 0) != 0 ? 0x3C00000 : 0x1400000;
+  W32(kIyconMax, uint32_t(lim));
+  W32(kIyconMin, uint32_t(-lim));
   if (settings::Num("cheat_levels", 0) != 0) {
     if (R16(kT2kMax) < 98) W16(kT2kMax, 98);
     if (R16(kTradMax) < 98) W16(kTradMax, 98);
@@ -424,11 +444,24 @@ void BeforeFrame(const Pad& pad) {
   uint32_t claw = R32(kPortClaw);
   bool aim = settings::Str("stick_mode", "lr") == "aim";
   double v = 0;
-  if (InPlay() && claw && claw < 0x200000) v = aim ? AimVelocity(pad, claw) : LrVelocity(pad);
-  else { g_dir = g_held = g_release_left = 0; g_target = -1; }
+  g_mouse_v = 0;
+  if (InPlay() && claw && claw < 0x200000) {
+    v = aim ? AimVelocity(pad, claw) : LrVelocity(pad);
+    double sens = std::clamp(settings::Num("t2k_mouse", 1), 0.0, 5.0);
+    if (sens <= 0) g_mouse = 0;
+    else if (pad.mouse_dx != 0) {
+      double lanes = pad.mouse_dx * sens * kMouseLanesPerCount * (settings::Num("t2k_mouse_reverse", 0) != 0 ? -1 : 1);
+      g_mouse = std::clamp(g_mouse + lanes, -3.0, 3.0);
+    }
+    if (g_mouse != 0) {
+      g_mouse_v = std::clamp(g_mouse, -kMouseMaxSpeed, kMouseMaxSpeed);
+      g_mouse_pos = int32_t(R32(claw + 16)) / 65536.0;
+      v = g_mouse_v;
+    }
+  } else { g_dir = g_held = g_release_left = 0; g_target = -1; g_mouse = 0; }
   g_v = v;
   if (InPlay()) W16(kView, uint16_t(std::clamp(int(settings::Num("camera_view", 0)), 0, 2)));
-  W16(kPortEnable, pad.dpad_lr ? 0 : 1);
+  W16(kPortEnable, pad.dpad_lr && g_mouse_v == 0 ? 0 : 1);
   W32(kPortVel, uint32_t(int32_t(std::lround(v * 65536.0))));
 }
 
@@ -452,15 +485,27 @@ void AfterFrame() {
   g_ticks_this_frame = uint16_t(t - g_last_ticks);
   g_last_ticks = t;
   g_frames_since_tick = g_ticks_this_frame ? 0 : g_frames_since_tick + 1;
+  uint32_t claw = R32(kPortClaw);
+  if (g_mouse_v != 0 && g_ticks_this_frame > 0 && claw && claw < 0x200000) {
+    double want = g_mouse_v * g_ticks_this_frame;
+    double moved = int32_t(R32(claw + 16)) / 65536.0 - g_mouse_pos;
+    int n = R16(kWebMax);
+    if (R16(kConnect) != 0 && n > 1) {   // closed web: the position wraps at n lanes
+      while (moved > n / 2.0) moved -= n;
+      while (moved < -n / 2.0) moved += n;
+    }
+    g_mouse -= want;
+    if (std::fabs(moved) < 0.5 * std::fabs(want) || g_mouse * g_mouse_v < 0 || std::fabs(g_mouse) < 1e-4) g_mouse = 0;
+  }
 }
 
 std::string Status() {
   char buf[200];
   uint32_t claw = R32(kPortClaw);
   double pos = claw && claw < 0x200000 ? int32_t(R32(claw + 16)) / 65536.0 : -1;
-  std::snprintf(buf, sizeof buf, "play=%d ticks=%d pos=%.3f v=%.3f accel=%08X lanes=%d closed=%d target=%d",
+  std::snprintf(buf, sizeof buf, "play=%d ticks=%d pos=%.3f v=%.3f accel=%08X lanes=%d closed=%d target=%d mouse=%.3f",
                 InPlay(), g_ticks_this_frame, pos, g_v, claw && claw < 0x200000 ? R32(claw + 24) : 0,
-                R16(kWebMax), R16(kConnect) != 0, g_target);
+                R16(kWebMax), R16(kConnect) != 0, g_target, g_mouse);
   return buf;
 }
 

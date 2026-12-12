@@ -9,16 +9,20 @@ struct BootWorkerServices {
 };
 // C-main 80020740..8002082C. Descriptor data belongs to the original caller.
 // The native service resolves recognized worker identities to native code.
-inline bool begin_boot_worker(CommandMemory& m,BootWorkerServices& services,uint32_t entryStack){
-    if((entryStack&15)||entryStack<0x80000200||entryStack>0x80800000)return false;
+// why (diagnostics, not original): the sub-step that failed.
+inline bool begin_boot_worker(CommandMemory& m,BootWorkerServices& services,uint32_t entryStack,const char** why=nullptr){
+    auto no=[&](const char* step){if(why)*why=step;return false;};
+    if((entryStack&15)||entryStack<0x80000200||entryStack>0x80800000)return no("entry stack out of range");
     const uint32_t sample[]{0x8031B5D0,0x53F8,0,0x53F8,0x1000,1};
-    for(unsigned i=0;i<6;++i)if(!m.write32(entryStack-0x18C+i*4,sample[i]))return false;
-    for(unsigned i=0;i<3;++i)if(!m.write32(entryStack-0x160+i*4,0))return false;
-    uint32_t scratch;if(!services.local_scratch(0x800B2AD8,scratch)||!m.write32(0x800B2AD4,scratch))return false;
+    for(unsigned i=0;i<6;++i)if(!m.write32(entryStack-0x18C+i*4,sample[i]))return no("writing the stack sample");
+    for(unsigned i=0;i<3;++i)if(!m.write32(entryStack-0x160+i*4,0))return no("clearing the stack words");
+    uint32_t scratch;if(!services.local_scratch(0x800B2AD8,scratch))return no("local_scratch");if(!m.write32(0x800B2AD4,scratch))return no("writing the scratch address");
     uint32_t destination,source,bytes;
-    if(!m.read32(0x800B1714,destination)||!m.read32(0x800B1710,source)||!m.read32(0x800B1718,bytes)||!services.load_worker(0,destination,source,bytes))return false;
-    if(!m.read32(0x800B1704,destination)||!m.read32(0x800B1700,source)||!m.read32(0x800B1708,bytes)||!services.load_worker(0,destination,source,bytes))return false;
-    return services.start_worker(0,0x20300000);
+    if(!m.read32(0x800B1714,destination)||!m.read32(0x800B1710,source)||!m.read32(0x800B1718,bytes))return no("reading the data descriptor");
+    if(!services.load_worker(0,destination,source,bytes))return no("load_worker (data)");
+    if(!m.read32(0x800B1704,destination)||!m.read32(0x800B1700,source)||!m.read32(0x800B1708,bytes))return no("reading the code descriptor");
+    if(!services.load_worker(0,destination,source,bytes))return no("load_worker (code)");
+    return services.start_worker(0,0x20300000)||no("start_worker (GPU pipeline)");
 }
 // C-main 8002082C..800209C0. Unlike the later interactive discovery routine,
 // this startup scan selects at most two matches. The byte-clear target is set

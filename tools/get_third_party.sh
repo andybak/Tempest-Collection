@@ -36,6 +36,9 @@ if [ -e "$TP/SDL" ]; then echo "exists, left alone: $TP/SDL"
 else
   echo "== SDL 3.4.16"
   git clone -q --depth 1 --branch release-3.4.16 https://github.com/libsdl-org/SDL "$TP/SDL"
+  # our patch: the GPU renderer's vertex uploads (third_party/patches/sdl; no first-use stalls in native T2K)
+  for p in "$PATCHES"/sdl/*.patch; do git -C "$TP/SDL" apply --ignore-whitespace "$p"; done
+  echo "   applied $(ls "$PATCHES"/sdl/*.patch | wc -l) patch(es)"
 fi
 
 fetch_at "$TP/mame-libretro" https://github.com/libretro/mame 5f5a07748ce5c239c4118463ce8e6473743d4859 \

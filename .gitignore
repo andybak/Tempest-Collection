@@ -51,3 +51,7 @@ __pycache__/
 
 # Native T3K build outputs
 build-native/
+# TxK VR demo (Jan 2015 PC build, Frogacuda's gift) + his launcher: never in git.
+TxK VR Demo/
+build_txkpc/
+third_party/dxc/

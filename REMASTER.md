@@ -174,7 +174,7 @@ $81EB52 (polyo2d solid polygons, pixel rings, sphere), donky $81F6A2 (web3d soli
   ripple ($804980 antelope 1; pace_ripple, default 2: 30 fps). The Top Guns background shares scar's caller.
 - Spawn markers (draw_pel, xcamel 5 snglpix, red $F0, camera z ~600 -> ~200): size x clamp(200 / z, 0.3, 1),
   2/3 of a particle at the far rim (owner: grow in, smaller than the other particles). 2026-12-01 (owner: now a
-  little too small): x remaster_spawn_size (default 1.3; menu "Enemy spawn dots"), the markers only. Menu DISPLAY: particle size,
+  little too small): x remaster_spawn_size (default 2.5 since 2026-12-06, owner: "perfect"; was 1.3; menu "Enemy spawn dots"), the markers only. Menu DISPLAY: particle size,
   lightning width, lightning glow (number items have a default now, not their minimum).
 - Run-ahead only where latency matters (t2k::LatencyMatters: play HUD up or level select's draw_oo): on the menu
   screens N extra frames a shown frame dropped emulation below real time (~40 fps in the window).
@@ -287,7 +287,10 @@ $81EB52 (polyo2d solid polygons, pixel rings, sphere), donky $81F6A2 (web3d soli
   at the owner's "offset ghost image of the UI" there; then _tunn and m7test2 (psycho: scar + psphere).
 - DONE: mode7 ported (DrawM7: per scanline z = |yfront| / k, rippled scale, ping-pong source row, x from the
   centre; a strip a line from a 640-wide image + mirror with wrap addressing, so the ceiling runs on across wide
-  windows; horizontal mip levels (640..40) per line by squeeze; m7.frag.hlsl: CRY-style dimming from the vertex
+  windows - CHANGED 2026-12-06 (owner): each line clipped to the image's 320 source columns as the original, so it
+  is a ribbon with weaving edges again, whole in wide windows (logs/bonush/ribbon.png: original left, ours right;
+  old_a.png = before). The dark blue band on the top few lines is older (same before the change); owner: most likely the CRT++ trails, fine
+  as is; horizontal mip levels (640..40) per line by squeeze; m7.frag.hlsl: CRY-style dimming from the vertex
   colour + 4 taps along the row; far lines fade into the horizon over the last 30% of the depth). scroll / row /
   ripple interpolated. Bonus states: logs/bonus.state (ceiling), logs/bonus16.state (tunnel), logs/bonus32.state
   (psycho); headless --poke=F:hexaddr:hexword (cweb $AA2A picks the type: 16 tunnel, 32 psycho).

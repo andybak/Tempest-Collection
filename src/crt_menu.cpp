@@ -4,20 +4,48 @@
 
 #include "settings.h"
 
+#include <cstring>
+
 namespace crt_menu {
 
-void Add(menu::Page& p, int max_mode, int def) {
-  auto mode = [def] { return int(settings::Num("crt", def)); };
+namespace {
+struct Override {
+  const char* key;
+  double value;
+};
+// The owner's Remaster CRT++ tune (native T2K, 2026-12-08), over the shared defaults.
+constexpr Override kT2k[] = {
+    {"crt_blur", 0.35},          {"crt_halation_size", 0.88}, {"crt_psy_trails", 0.70},
+    {"crt_psy_length", 0.38},    {"crt_psy_zoom", 0.20},      {"crt_psy_tint", 0.40},
+    {"crt_psy_gain", 0.8},       {"crt_psy_glow", 3.5},       {"crt_psy_saturation", 1.35},
+};
+const Override* g_begin = nullptr;
+const Override* g_end = nullptr;
+}  // namespace
+
+double Default(const char* key, double shared) {
+  for (const Override* o = g_begin; o != g_end; ++o)
+    if (!std::strcmp(o->key, key)) return o->value;
+  return shared;
+}
+
+void UseT2kDefaults() {
+  g_begin = std::begin(kT2k);
+  g_end = std::end(kT2k);
+}
+
+void Add(menu::Page& p, int max_mode, int def, const char* key) {
+  auto mode = [def, key] { return int(settings::Num(key, def)); };
   auto on = [mode] { return mode() >= 1; };
   auto pp_on = [mode] { return mode() == 2; };
   p.Header("CRT");
   menu::Item* look = max_mode >= 2
-      ? p.Choice("CRT look", "crt", {"0", "1", "2"}, {"Off", "CRT+", "CRT++ (trails, bleed, glow)"})
-      : p.Choice("CRT look", "crt", {"0", "1"}, {"Off", "CRT+"});
+      ? p.Choice("CRT look", key, {"0", "1", "2"}, {"Off", "CRT+", "CRT++ (trails, bleed, glow)"})
+      : p.Choice("CRT look", key, {"0", "1"}, {"Off", "CRT+"});
   look->def_value = std::to_string(def);
   p.Sub("Fine-tune CRT");
   auto c = [&](const char* l, const char* k, double lo, double hi, double st, const char* f, double d) {
-    p.Number(l, k, lo, hi, st, f, d)->when = on;
+    p.Number(l, k, lo, hi, st, f, Default(k, d))->when = on;
   };
   c("Scanlines", "crt_scanlines", 0, 1, 0.05, "%.2f", 0.45);
   c("Beam, dark colours", "crt_beam_min", 0, 1, 0.05, "%.2f", 0.35);
@@ -35,7 +63,7 @@ void Add(menu::Page& p, int max_mode, int def) {
   c("Bloom", "crt_overflow", 0, 1, 0.05, "%.2f", 0.85);
   if (max_mode < 2) return;
   auto pp = [&](const char* l, const char* k, double lo, double hi, double st, const char* f, double d) {
-    p.Number(l, k, lo, hi, st, f, d)->when = pp_on;
+    p.Number(l, k, lo, hi, st, f, Default(k, d))->when = pp_on;
   };
   pp("CRT++ trails", "crt_psy_trails", 0, 2, 0.05, "%.2f", 0.9);
   pp("CRT++ trail length (s)", "crt_psy_length", 0, 1, 0.01, "%.2f", 0.4);

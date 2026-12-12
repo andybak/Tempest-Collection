@@ -1,0 +1,21 @@
+# Tempest Collection frontend
+
+The Windows launcher starts `t2k.exe --from-launcher`. The executable locates the supported cartridge by contents under the adjacent `game` directory. It also accepts an explicit cartridge path and `--userdata=folder`.
+
+The overlay, font, bindings, controller selector and volume control come from [jedeyesniv-art/Tempest-Collection](https://github.com/jedeyesniv-art/Tempest-Collection/tree/49c789d452db05f0e3b3352ed4cd010cbab7311a). The shared controller service also exposes the other connected pad for the second Jaguar port. The native frontend adapts the collection's left/right ramp, aim-at-lane movement, spinner displacement and original-menu Back behavior. Analog movement is applied at each native claw update. D-pad movement and attract-mode control use the reconstructed cartridge routines.
+
+Build with CMake, C++20, SDL3 and `-DT2K_COLLECTION=ON`, then build target `t2k`. For a test installation, back up the collection's existing t2k.exe and place the native t2k.exe and its matching SDL3.dll beside TempestCollection.exe. The launcher resumes when the native game exits. For an isolated trial, pass a ROM directly and give the program its own userdata directory.
+
+Escape or controller Back opens the overlay. The Game, Controls and Picture sections expose volume, return to title, camera view, controller selection, stick and spinner settings, button and keyboard bindings, and fullscreen. Resume restores the game's clock at the point it was paused. The launcher volume settings and per-game bindings use the collection's original settings files. Native cartridge progress is stored in `userdata/tempest2000-native.eeprom`. Picture offers Original, Enhanced, or Remaster graphics and a display frame cap. Audio controls spatial positioning and the simultaneous effect limit independently. See COLLECTION-HANDOFF.md in the package root for integration and verification.
+
+Default keyboard controls are arrows to move, Z to fire, X to jump when available, C to zap, O for Option, P or Enter for Pause and V for camera. PC numpad keys operate the Jaguar keypad. Default controller bindings are south to fire, west or either trigger to jump, east or right shoulder to zap, north for Option, Start for Pause and left shoulder for camera. Mouse buttons are left to fire, right to jump and middle to zap. The original game's own button configuration can change the meaning of its A/B/C inputs.
+
+In the gate bonus rounds the left stick steers horizontally and vertically. In the spiral tunnel it steers around the circumference. All stick modes use the Direct analog curve and deadzone for bonus steering. Full deflection reaches the course speed limit. A spinner or mouse adds relative horizontal movement with its configured gain and direction. It can be combined with vertical stick or D-pad movement in gate rounds.
+
+Enhanced graphics use Direct3D 11. When a compatible renderer is unavailable the game uses Original graphics. Tempest 2000 was created by Llamasoft. The native reconstruction used the annotated assembly from [mwenge/tempest2k](https://github.com/mwenge/tempest2k) and BigPEmu as a reference.
+
+Under Game, choose a save slot (1–5), then Save state or Load state. Each slot shows its last save time. Native states are stored under userdata/states/. The cartridge EEPROM continues to hold persistent scores and unlocks. Native save states are adapted from jedeyesniv-art’s Tempest Collection integration.
+
+## Remaster presentation
+
+Select **Picture → Graphics → Remaster**. Fine-tune Remaster controls beam width, particles, spawn markers, lightning, enemy shots and power-ups. Enhanced and Remaster share the native Direct3D 11 renderer. CRT+ and CRT++ use the collection shaders from jedeyesniv-art. Remaster defaults to CRT++ with light-layer trails. Original has an independent CRT selection that defaults to Off. The CRT tuning sliders are shared. Enhanced defaults to its unfiltered presentation. With Graphics set to Enhanced, choose CRT → CRT look → CRT++ to enable separate raster and light processing. The native beam and photon layers bypass the raster mask and scanlines. The score artwork and dancing text retain their raster treatment and excite the trails.

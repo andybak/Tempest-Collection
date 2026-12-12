@@ -36,6 +36,9 @@ void Install(bool from_launcher,bool profile_mode) {
   controls::Setup({{"a", "A / fire"}, {"b", "B / zapper"}, {"c_left", "C-left"}, {"c_up", "C-up"}, {"c_down", "C-down"},
                    {"c_right", "C-right"}, {"l", "L"}, {"r", "R / jump"}, {"start", "Start"}, {"nuon", "Nuon button"}, {"camera", "Camera view"}},
                   defaults);
+  // Keys: as the fixed keyboard was before they could be bound (native_sdl_input.h: Z A, X B, J / I / K / L the C
+  // buttons, Q L, E R, Enter Start, Tab Nuon); V camera is new.
+  controls::SetupKeys({"Z", "X", "J", "I", "K", "L", "Q", "E", "Return", "Tab", "V"});
 
   menu::SetAccent(1.f, 80 / 255.f, 1.f);   // the launcher's colour for this game (launcher_view.cpp kStyles)
   menu::Page p;
@@ -44,11 +47,11 @@ void Install(bool from_launcher,bool profile_mode) {
   p.Choice("Volume", "volume", {"0", "0.25", "0.5", "0.75", "1", "1.25", "1.5"},
            {"Off", "25%", "50%", "75%", "100%", "125%", "150%"})->def_value = "1";
   p.Button("Restart the game", kRestart, true);
-  // Level progress (t3k_main.cpp keepProgress): the game's own password levels 17, 19 .. 127; applied at the main menu.
+  // Level progress (t3k_main.cpp keepProgress): the game's own password levels 17, 19 .. 129; applied at the main menu.
   p.Choice("Remember furthest level", "t3k_keep_progress", {"1", "0"}, {"On", "Off"});
   {
     std::vector<std::string> values{"0"}, names{"Default"};
-    for (int level = 17; level <= 127; level += 2) { values.push_back(std::to_string(level)); names.push_back(std::to_string(level)); }
+    for (int level = 17; level <= 129; level += 2) { values.push_back(std::to_string(level)); names.push_back(std::to_string(level)); }
     p.Choice("Start level (as its password)", "t3k_start_level", values, names);
   }
   auto originalCadence=[profile_mode]{return !profile_mode;};
@@ -68,6 +71,8 @@ void Install(bool from_launcher,bool profile_mode) {
   p.Choice("Nudge assist (a tap = one lane)", "t3k_nudge", {"1", "0"}, {"On", "Off"})->when = pad;
   p.Number("  Hold to sweep after", "t3k_nudge_hold", 0, 0.5, 0.01, "%.2f s", 0.08)->when = [pad] { return pad() && settings::Num("t3k_nudge",1)!=0; };
   p.Number("Mouse / trackpad with the pad (0 = off)", "t3k_pad_mouse", 0, 5, 0.05, "%.2fx", 1)->when = pad;
+  p.Choice("Spinner / mouse direction", "t3k_mouse_reverse", {"0", "1"}, {"Normal", "Reversed"})->when =
+      [] { return settings::Str("controller","auto")=="mouse" || settings::Num("t3k_pad_mouse",1) > 0; };
   p.Binds();
   if(profile_mode){
     p.Header("TIMING");
@@ -88,7 +93,7 @@ void Install(bool from_launcher,bool profile_mode) {
   auto rem = [] { return settings::Num("native_view", 1) == 1; };
   auto sharp = [] { return settings::Num("native_view", 1) == 1 && settings::Num("sharp_vectors", 1) != 0; };
   p.Choice("Renderer", "native_view", {"1", "0"}, {"Remaster", "Original resolution (native)"});
-  auto* aspect=p.Choice("  Aspect ratio", "native_aspect", {"4:3","16:9","21:9"}, {"4:3 (original)","16:9","21:9"});
+  auto* aspect=p.Choice("  Aspect ratio", "native_aspect", {"auto","4:3","16:10","16:9","21:9"}, {"Auto (fit screen)","4:3 (original)","16:10","16:9","21:9"});
   aspect->when=rem;aspect->refresh=[](menu::Item& item){item.def_value=tempest_native::native_aspect_choice();};
   p.Choice("    HUD layout", "native_wide_hud", {"1","0"}, {"Wide corners","Original"})->when=[] {return settings::Num("native_view",1)==1&&tempest_native::native_aspect_choice()!="4:3";};
   p.Choice("  Camera view (LB)", "t3k_camera", {"0","1"}, {kCameraNames[0],kCameraNames[1]})->when=rem;

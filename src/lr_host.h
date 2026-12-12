@@ -45,6 +45,22 @@ void SetMouse(int dx, int dy);
 // touchscreen): x, y from 0 (left / top) to 1 (right / bottom); down = false lifts it.
 void SetTouch(bool down, float x, float y);
 void RunFrame();                // one retro_run
+// Timings of the last RunFrame (ns): all of retro_run, and within it the wait for the GPU and the copy of a GL
+// picture into LastFrame. on = also glFinish before the copy, so the wait is measured apart (txk --perf).
+struct Perf {
+  bool on = false;
+  bool read_back = false;   // this RunFrame filled LastFrame's pixels
+  uint64_t run_ns = 0, gpu_wait_ns = 0, copy_ns = 0;
+};
+Perf& FramePerf();
+// A GL core's picture without a copy through the CPU (txk's window). With readback off, LastFrame keeps only the
+// width and height until ReadBack; BlitTo copies the picture on the GPU, top row first, into a GL_TEXTURE_2D of a
+// context that shares the core's (made with SDL_GL_SHARE_WITH_CURRENT_CONTEXT after MakeContextCurrent).
+void SetCpuReadback(bool on);
+bool HasGLFrame();               // the last picture is a GL one (BlitTo / ReadBack work)
+bool ReadBack();                 // LastFrame's pixels now, from the GL picture (shots)
+bool BlitTo(unsigned gl_texture);
+bool MakeContextCurrent();       // the core's GL context; false = there is none
 const Frame& LastFrame();
 uint64_t NewFrames();           // pictures the core has handed over so far (repeats of the last one not counted)
 double Fps();

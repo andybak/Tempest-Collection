@@ -10,23 +10,36 @@ namespace profiling=tempest_native::profiling;
 #include <cstring>
 #include <stdexcept>
 
+#include "gpu_shaders.h"
 #include "shaders/ycc_fade.dxil.h"
+#include "shaders/ycc_fade.spirv.h"
 #include "shaders/ycc_in.dxil.h"
+#include "shaders/ycc_in.spirv.h"
 #include "shaders/ycc_out.dxil.h"
+#include "shaders/ycc_out.spirv.h"
 #include "shaders/ycc_ripple.dxil.h"
+#include "shaders/ycc_ripple.spirv.h"
 #include "shaders/ycc_ring.dxil.h"
+#include "shaders/ycc_ring.spirv.h"
 #include "shaders/ycc_number.dxil.h"
+#include "shaders/ycc_number.spirv.h"
 #include "shaders/ycc_web.dxil.h"
+#include "shaders/ycc_web.spirv.h"
 #include "shaders/ycc_disc.dxil.h"
+#include "shaders/ycc_disc.spirv.h"
 #include "shaders/ycc_vector.dxil.h"
+#include "shaders/ycc_vector.spirv.h"
 #include "shaders/ycc_plane_z.dxil.h"
+#include "shaders/ycc_plane_z.spirv.h"
 #include "shaders/ycc_temporal.dxil.h"
+#include "shaders/ycc_temporal.spirv.h"
 
 namespace t3knative {
 
 // The YCrCb pipeline (InitPipeline): pictures' colours are YCrCb bytes / 255 (R = Y, G = Cr, B = Cb) and the renderer
 // works in YCrCb like the hardware, converting to RGB only for the window. Off = the old RGB path.
 bool g_ycc = false;
+std::string g_gpuRendererFailure, g_pipelineFailure;   // start-up failure messages
 // Sharp vectors (SetLineStyle): items up to g_sharp_size game pixels across (text, claw, enemies, HUD - not the web or
 // the full-screen streaks) get a thin core at g_core x the line's width plus a glow at its own width x g_glow.
 bool g_sharp = false;
@@ -171,13 +184,9 @@ SDL_GPURenderState* g_fade = nullptr;   // zoom feedback with fade (uniform: x =
 SDL_GPURenderState* g_out = nullptr;    // YCrCb -> RGB
 SDL_GPURenderState* g_in = nullptr;     // RGB -> YCrCb
 
-SDL_GPURenderState* MakeState(SDL_Renderer* r, const unsigned char* code, size_t size, int uniforms, SDL_GPUShader** sh) {
+SDL_GPURenderState* MakeState(SDL_Renderer* r, const gpushader::Code& code, int uniforms, SDL_GPUShader** sh) {
   SDL_GPUShaderCreateInfo info{};
-  info.code = code;
-  info.code_size = size;
-  info.entrypoint = "main";
-  info.format = SDL_GPU_SHADERFORMAT_DXIL;
-  info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+  if (!gpushader::Fill(g_device, code, info)) return nullptr;
   info.num_samplers = 1;
   info.num_uniform_buffers = uint32_t(uniforms);
   if (!(*sh = SDL_CreateGPUShader(g_device, &info))) return nullptr;
@@ -2054,16 +2063,17 @@ void ClearBlack(SDL_Renderer* ren) {
 }
 
 SDL_Renderer* CreateRenderer(SDL_Window* window) {
-  SDL_PropertiesID props = SDL_CreateProperties();
-  SDL_SetPointerProperty(props, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window);
-  const char* name = SDL_getenv("T3K_RENDERER");   // tests: another renderer (direct3d11, ...)
-  SDL_SetStringProperty(props, SDL_PROP_RENDERER_CREATE_NAME_STRING, name ? name : "gpu");
-  SDL_SetBooleanProperty(props, SDL_PROP_RENDERER_CREATE_GPU_SHADERS_DXIL_BOOLEAN, true);
-  SDL_Renderer* r = SDL_CreateRendererWithProperties(props);
-  SDL_DestroyProperties(props);
-  if (!r) r = SDL_CreateRenderer(window, nullptr);
+  // T3K_RENDERER: tests, another renderer (direct3d11, ...). Direct3D 12, else Vulkan (gpu_shaders.h).
+  SDL_Renderer* r = gpushader::CreateRenderer(window, SDL_getenv("T3K_RENDERER"), g_gpuRendererFailure);
+  if (!g_gpuRendererFailure.empty()) {
+    g_gpuRendererFailure = "GPU renderer not created: " + g_gpuRendererFailure;
+    std::fprintf(stderr, "t3k native: %s\n", g_gpuRendererFailure.c_str());
+  }
+  if (r) if (SDL_GPUDevice* device = SDL_GetGPURendererDevice(r)) std::fprintf(stderr, "t3k native: GPU driver %s\n", SDL_GetGPUDeviceDriver(device));
   return r;
 }
+
+const std::string& PipelineFailure() { return g_pipelineFailure; }
 
 void SetLineStyle(bool sharp, float core, float glow, float max_size) {
   g_sharp = sharp;
@@ -2089,24 +2099,41 @@ bool InitPipeline(SDL_Renderer* ren) {
   if(g_ycc&&g_pipelineRenderer==ren&&g_device==SDL_GetGPURendererDevice(ren))return true;
   ShutdownPipeline();
   g_ycc = false;
-  if (SDL_getenv("T3K_NATIVE_RGB")) return false;   // tests: the old RGB path
+  const char* rname = ren ? SDL_GetRendererName(ren) : nullptr;
+  g_pipelineFailure = std::string("renderer in use: ") + (rname ? rname : "none");
+  if (!g_gpuRendererFailure.empty()) g_pipelineFailure += "; " + g_gpuRendererFailure;
+  if (SDL_getenv("T3K_NATIVE_RGB")) { g_pipelineFailure += "; T3K_NATIVE_RGB is set"; return false; }   // tests: the old RGB path
   g_device = SDL_GetGPURendererDevice(ren);
-  if (!g_device || !(SDL_GetGPUShaderFormats(g_device) & SDL_GPU_SHADERFORMAT_DXIL)) return false;
-  g_fade = MakeState(ren, k_ycc_fade_dxil, sizeof(k_ycc_fade_dxil), 1, &g_shader[0]);
-  g_out = MakeState(ren, k_ycc_out_dxil, sizeof(k_ycc_out_dxil), 0, &g_shader[1]);
-  g_in = MakeState(ren, k_ycc_in_dxil, sizeof(k_ycc_in_dxil), 0, &g_shader[2]);
-  g_ripple = MakeState(ren, k_ycc_ripple_dxil, sizeof(k_ycc_ripple_dxil), 1, &g_shader[3]);
-  g_ring = MakeState(ren, k_ycc_ring_dxil, sizeof(k_ycc_ring_dxil), 1, &g_shader[4]);
-  g_number=MakeState(ren,k_ycc_number_dxil,sizeof(k_ycc_number_dxil),1,&g_shader[5]);
-  g_web=MakeState(ren,k_ycc_web_dxil,sizeof(k_ycc_web_dxil),1,&g_shader[6]);
-  g_disc=MakeState(ren,k_ycc_disc_dxil,sizeof(k_ycc_disc_dxil),0,&g_shader[8]);
-  g_vector=MakeState(ren,k_ycc_vector_dxil,sizeof(k_ycc_vector_dxil),1,&g_shader[9]);
+  if (!g_device) { g_pipelineFailure += "; it has no GPU device"; return false; }
+  {
+    const char* driver = SDL_GetGPUDeviceDriver(g_device);
+    g_pipelineFailure += std::string("; GPU driver: ") + (driver ? driver : "?");
+    if (!gpushader::Usable(g_device)) {
+      char formats[80]; std::snprintf(formats, sizeof formats, "; it takes neither DXIL nor SPIR-V shaders (formats %X)", unsigned(SDL_GetGPUShaderFormats(g_device)));
+      g_pipelineFailure += formats; return false;
+    }
+  }
+  auto check = [&](SDL_GPURenderState* state, const char* shader) {
+    if (!state && g_pipelineFailure.find("shader ") == std::string::npos) {
+      const char* e = SDL_GetError();
+      g_pipelineFailure += std::string("; shader ") + shader + " failed: " + (e && *e ? e : "no SDL message");
+    }
+    return state;
+  };
+  g_fade = check(MakeState(ren, GPU_SHADER(ycc_fade), 1, &g_shader[0]), "ycc_fade");
+  g_out = check(MakeState(ren, GPU_SHADER(ycc_out), 0, &g_shader[1]), "ycc_out");
+  g_in = check(MakeState(ren, GPU_SHADER(ycc_in), 0, &g_shader[2]), "ycc_in");
+  g_ripple = check(MakeState(ren, GPU_SHADER(ycc_ripple), 1, &g_shader[3]), "ycc_ripple");
+  g_ring = MakeState(ren, GPU_SHADER(ycc_ring), 1, &g_shader[4]);
+  g_number=MakeState(ren, GPU_SHADER(ycc_number), 1,&g_shader[5]);
+  g_web=MakeState(ren, GPU_SHADER(ycc_web), 1,&g_shader[6]);
+  g_disc=MakeState(ren, GPU_SHADER(ycc_disc), 0,&g_shader[8]);
+  g_vector=MakeState(ren, GPU_SHADER(ycc_vector), 1,&g_shader[9]);
   g_vectorTexture=SDL_CreateTexture(ren,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STATIC,1,1);
   if(g_vectorTexture){uint32_t white=0xFFFFFFFF;SDL_UpdateTexture(g_vectorTexture,nullptr,&white,4);SDL_SetTextureBlendMode(g_vectorTexture,SDL_BLENDMODE_BLEND);}
-  g_planeZ=MakeState(ren,k_ycc_plane_z_dxil,sizeof(k_ycc_plane_z_dxil),1,&g_shader[10]);
-  SDL_GPUShaderCreateInfo temporal{};temporal.code=k_ycc_temporal_dxil;temporal.code_size=sizeof(k_ycc_temporal_dxil);
-  temporal.entrypoint="main";temporal.format=SDL_GPU_SHADERFORMAT_DXIL;temporal.stage=SDL_GPU_SHADERSTAGE_FRAGMENT;temporal.num_samplers=2;temporal.num_uniform_buffers=1;
-  g_shader[7]=SDL_CreateGPUShader(g_device,&temporal);
+  g_planeZ=MakeState(ren, GPU_SHADER(ycc_plane_z), 1,&g_shader[10]);
+  SDL_GPUShaderCreateInfo temporal{};temporal.num_samplers=2;temporal.num_uniform_buffers=1;
+  g_shader[7]=gpushader::Fill(g_device,GPU_SHADER(ycc_temporal),temporal)?SDL_CreateGPUShader(g_device,&temporal):nullptr;
   SDL_GPUSamplerCreateInfo sampler{};sampler.min_filter=sampler.mag_filter=SDL_GPU_FILTER_NEAREST;
   sampler.address_mode_u=sampler.address_mode_v=sampler.address_mode_w=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
   g_temporalSampler=SDL_CreateGPUSampler(g_device,&sampler);

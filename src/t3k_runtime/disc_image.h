@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,6 +32,9 @@ public:
   // Reads len bytes at byte offset off; returns the bytes read (short at the end of the disc).
   size_t read(uint64_t off, void* buf, size_t len);
 
+  // Tests: waits until the warm start (startWarm) has decoded every track's opening read.
+  void waitWarm() { if (warmer.joinable()) warmer.join(); }
+
   // True if the file starts with the NUZ magic.
   static bool IsNuzFile(const char* path);
 
@@ -40,6 +44,7 @@ private:
   bool decodeFrames(Segment& s, uint64_t frame, uint32_t frames, uint8_t* out);
   bool decodeDirect(Segment& s, uint64_t frame, uint32_t frames, uint8_t* out);
   void waitPrefetch();
+  void startWarm();
 
   FILE* fp = nullptr;
   std::string path;
@@ -55,6 +60,9 @@ private:
   uint32_t pfFrames = 0;
   bool pfOk = false;
   std::vector<uint8_t> pfBuf;
+  // the warm start (disc_image.cpp startWarm): each music track's opening read decoded at startup
+  std::thread warmer;
+  std::atomic<bool> warmStop{false};
 };
 
 #endif

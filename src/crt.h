@@ -21,6 +21,8 @@ void SetModeDefault(int def, int max_mode);
 bool Available();
 int Mode();          // 0 off (or unavailable), 1 CRT+, 2 CRT++ (trails, colour bleed, more glow)
 void LoadSettings(); // rereads the settings (cheap: call once a frame)
+// The same, the look read from mode_key (def when missing): native T2K's Original has its own look setting.
+void LoadSettings(const char* mode_key, int def);
 // The native scar feedback: `src` (the last frame, window-sized) drawn over the current target so that each window
 // corner shows src at corners[k] (window pixels), its intensity lowered by dim (0..1; the shader, else undimmed).
 // melt (the screen-transition melt; null = none): a noise warp changing every step (wobble, uv), an uneven downward
@@ -34,6 +36,9 @@ void DrawScar(SDL_Renderer* renderer, SDL_Texture* src, const float corners[4][2
 
 // Draws `texture` into view with the CRT look (Mode() > 0), else as it is. src_w / src_h: the picture's own
 // resolution when the texture is bigger (the scanlines and mask follow the game's lines); 0 = the texture's size.
-void DrawPicture(SDL_Renderer* renderer, SDL_Texture* texture, const SDL_FRect& view, float src_w = 0, float src_h = 0);
+// feed (CRT++ only; null = the picture): the picture the trails grow from - native T2K's light layer (vectors,
+// stars, particles), so text, sprites and solids stay sharp; the same size as `texture`.
+void DrawPicture(SDL_Renderer* renderer, SDL_Texture* texture, const SDL_FRect& view, float src_w = 0, float src_h = 0,
+                 SDL_Texture* feed = nullptr);
 
 }  // namespace crt
