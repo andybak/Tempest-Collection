@@ -1,0 +1,28 @@
+# Optional PC VR support. Desktop/preview builds do not require the OpenXR SDK.
+option(TEMPEST_OPENXR "Enable the Windows OpenXR/D3D11 presenter for Tempest 2000" OFF)
+set(TEMPEST_OPENXR_ROOT "" CACHE PATH "OpenXR SDK install or extracted OpenXR.Loader NuGet package")
+if(TEMPEST_OPENXR)
+  if(NOT WIN32)
+    message(FATAL_ERROR "The initial OpenXR presenter uses Windows D3D11; stereo preview is portable.")
+  endif()
+  find_path(TEMPEST_OPENXR_INCLUDE openxr/openxr.h HINTS "${TEMPEST_OPENXR_ROOT}/include" REQUIRED)
+  find_library(TEMPEST_OPENXR_LIBRARY openxr_loader
+    HINTS "${TEMPEST_OPENXR_ROOT}/lib" "${TEMPEST_OPENXR_ROOT}/native/x64/release/lib" REQUIRED)
+  find_file(TEMPEST_OPENXR_DLL openxr_loader.dll
+    HINTS "${TEMPEST_OPENXR_ROOT}/bin" "${TEMPEST_OPENXR_ROOT}/native/x64/release/bin" REQUIRED)
+  target_include_directories(t2k PRIVATE "${TEMPEST_OPENXR_INCLUDE}")
+  target_compile_definitions(t2k PRIVATE TEMPEST_OPENXR=1)
+  target_link_libraries(t2k PRIVATE "${TEMPEST_OPENXR_LIBRARY}" d3d11 dxgi)
+  add_custom_command(TARGET t2k POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TEMPEST_OPENXR_DLL}" $<TARGET_FILE_DIR:t2k>)
+endif()
+if(BUILD_TESTING)
+  add_executable(t2k_vr_input_test tests/t2k_vr_input.cpp src/controls.cpp src/settings.cpp)
+  target_include_directories(t2k_vr_input_test PRIVATE src)
+  target_link_libraries(t2k_vr_input_test PRIVATE SDL3::SDL3-static)
+  add_test(NAME t2k_vr_input COMMAND t2k_vr_input_test)
+  add_executable(t2k_stereo_test tests/t2k_stereo.cpp)
+  target_include_directories(t2k_stereo_test PRIVATE src)
+  target_link_libraries(t2k_stereo_test PRIVATE SDL3::SDL3-static)
+  add_test(NAME t2k_stereo COMMAND t2k_stereo_test)
+endif()

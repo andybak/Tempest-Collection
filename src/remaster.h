@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "host.h"
+#include "stereo_view.h"
 
 namespace remaster {
 
@@ -15,12 +16,14 @@ struct Line {
   float x0, y0, x1, y1;
   uint32_t c0, c1;     // 0xRRGGBB
   bool thick;          // the game's thick vectors (drawn twice, 1 px apart)
+  float z0 = 0, z1 = 0;  // camera depths (Z / 16384), retained for stereo; zero = flat artwork
 };
 
 // A filled triangle (Gouraud), same space.
 struct Tri {
   float x[3], y[3];
   uint32_t c[3];
+  float z[3] = {};
 };
 
 // A star (a dot), same space.
@@ -28,6 +31,7 @@ struct Dot {
   float x, y;
   uint32_t c;
   float size = 1.f;   // game pixels
+  float z = 0;
 };
 
 bool Install();                       // after t2k::Install
@@ -86,5 +90,10 @@ void DumpLines(const std::string& path);   // x0 y0 x1 y1 per line (GPU screen s
 
 // Window: our lines over the picture placed at dst (the emulated frame's rectangle).
 void Draw(SDL_Renderer* ren, const SDL_FRect& dst, unsigned frame_w, unsigned frame_h);
+// Draw the same captured/interpolated scene from an eye pose, without advancing the game or feedback history.
+void DrawStereo(SDL_Renderer* ren, const stereo::View& view, SDL_Texture* overlay, unsigned frame_w,
+                unsigned frame_h);
+void SetStereoCapture(bool enabled);  // retain primitives outside the desktop's crop
+bool StereoNeedsPanel();              // screen-space effects not yet represented as a stereo scene
 
 }  // namespace remaster

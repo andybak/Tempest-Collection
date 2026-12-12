@@ -34,6 +34,8 @@ endif()
 
 add_executable(t2k WIN32 src/main.cpp src/host.cpp src/settings.cpp src/volume.cpp src/runlog.cpp src/t2k.cpp src/menu.cpp src/pixfont.cpp src/t2k_menu.cpp src/controls.cpp src/pads.cpp src/traps.cpp src/gpulog.cpp src/jagsurvey.cpp src/remaster.cpp src/perf.cpp src/xbr.cpp src/crt.cpp src/crt_menu.cpp src/t2k_native/collie.cpp src/t2k_native/flipper.cpp src/t2k_native/oracle.cpp res/t2k.rc)
 target_link_libraries(t2k PRIVATE vj_core SDL3::SDL3-static)
+target_sources(t2k PRIVATE src/t2k_vr.cpp)
+include(cmake/TempestOpenXR.cmake)
 target_compile_definitions(t2k PRIVATE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
 if(WIN32)
   target_link_libraries(t2k PRIVATE ws2_32 iphlpapi winmm)

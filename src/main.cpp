@@ -36,6 +36,7 @@
 #include "t2k_native/t2k_symbols.h"
 #include "host.h"
 #include "remaster.h"
+#include "t2k_vr.h"
 #include "xbr.h"
 #include "crt.h"
 
@@ -131,7 +132,7 @@ std::string FindRom(const std::string& given, const char* title_word) {
 // maps RetroPad B -> Jag B, A -> Jag A, Y -> Jag C, SELECT -> Pause, START -> Option, X -> keypad 0.
 // Fixed: d-pad / left stick move, Back = settings menu. Keyboard: Z fire, X jump, C Superzapper, O Option,
 // P / Enter Pause, arrows move, Esc menu.
-host::Input ReadPad(SDL_Gamepad* pad, uint32_t held, const bool* keys, t2k::Pad* tp) {
+host::Input ReadPad(SDL_Gamepad* pad, SDL_Gamepad* xr_pad, uint32_t held, const bool* keys, t2k::Pad* tp) {
   *tp = {};
   host::Input in;
   auto set = [&](int b, bool on) { if (on) in.buttons |= uint16_t(1u << b); };
@@ -140,23 +141,26 @@ host::Input ReadPad(SDL_Gamepad* pad, uint32_t held, const bool* keys, t2k::Pad*
   set(host::Y, controls::FnHeld(held, t2k_menu::kZap));
   set(host::START, controls::FnHeld(held, t2k_menu::kOption));
   set(host::SELECT, controls::FnHeld(held, t2k_menu::kPause));
-  if (pad) {
-    auto btn = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad, b); };
+  for (auto* source : {pad, xr_pad}) {
+    if (!source) continue;
+    auto btn = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(source, b); };
     set(host::UP, btn(SDL_GAMEPAD_BUTTON_DPAD_UP));
     set(host::DOWN, btn(SDL_GAMEPAD_BUTTON_DPAD_DOWN));
     set(host::LEFT, btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT));
     set(host::RIGHT, btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT));
-    in.lx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-    in.ly = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-    tp->dpad_lr = btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
-    tp->lx = std::max(-1.f, in.lx / 32767.f);
-    tp->ly = std::max(-1.f, in.ly / 32767.f);
-    // The stick also works as a d-pad for the game's menus (in play the claw hook ignores the pad bits).
-    set(host::LEFT, in.lx < -16000);
-    set(host::RIGHT, in.lx > 16000);
-    set(host::UP, in.ly < -16000);
-    set(host::DOWN, in.ly > 16000);
+    const auto lx = SDL_GetGamepadAxis(source, SDL_GAMEPAD_AXIS_LEFTX);
+    const auto ly = SDL_GetGamepadAxis(source, SDL_GAMEPAD_AXIS_LEFTY);
+    if (std::abs(int(lx)) > std::abs(int(in.lx))) in.lx = lx;
+    if (std::abs(int(ly)) > std::abs(int(in.ly))) in.ly = ly;
+    tp->dpad_lr |= btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
   }
+  tp->lx = std::max(-1.f, in.lx / 32767.f);
+  tp->ly = std::max(-1.f, in.ly / 32767.f);
+  // The stick also works as a d-pad for the game's menus (in play the claw hook ignores the pad bits).
+  set(host::LEFT, in.lx < -16000);
+  set(host::RIGHT, in.lx > 16000);
+  set(host::UP, in.ly < -16000);
+  set(host::DOWN, in.ly > 16000);
   if (keys) {
     set(host::UP, keys[SDL_SCANCODE_UP]);
     set(host::DOWN, keys[SDL_SCANCODE_DOWN]);
@@ -292,6 +296,7 @@ int main(int argc, char** argv) {
   uint32_t peek_addr = 0;   // --peek=F0:F1:hexaddr: a RAM long each frame (stderr)
   bool novsync = false;   // --novsync: present unthrottled (performance tests)
   bool from_launcher = false;   // --from-launcher: started by tempest.exe (the menu says "Return to launcher")
+  t2kvr::Options vr_options;
   int menu_test = 0;   // --menu (1) / --menu=all (2): open the menu at start (tests; winshot counts presents)
   std::vector<Shot> rmshots;
   int runahead = 0;
@@ -305,6 +310,13 @@ int main(int argc, char** argv) {
     std::string a = argv[i];
     auto val = [&](const char* p) { return a.substr(std::strlen(p)); };
     if (a == "--headless") headless = true;
+    else if (a == "--vr" || a == "--vr-preview") {
+      vr_options.enabled = true;
+      vr_options.preview = a == "--vr-preview";
+    } else if (a.rfind("--vr-distance=", 0) == 0)
+      vr_options.distance = float(std::atof(val("--vr-distance=").c_str()));
+    else if (a.rfind("--vr-scale=", 0) == 0)
+      vr_options.metres_per_unit = float(std::atof(val("--vr-scale=").c_str()));
     else if (a.rfind("--frames=", 0) == 0) frames = std::atoi(val("--frames=").c_str());
     else if (a.rfind("--runahead=", 0) == 0) runahead = std::atoi(val("--runahead=").c_str());
     else if (a.rfind("--winsize=", 0) == 0) {
@@ -403,6 +415,14 @@ int main(int argc, char** argv) {
     } else if (a[0] != '-') rom = a;
   }
 
+  if (vr_options.enabled && (headless || !std::isfinite(vr_options.distance) || vr_options.distance < 0.25f ||
+                             vr_options.distance > 10 || !std::isfinite(vr_options.metres_per_unit) ||
+                             vr_options.metres_per_unit < 0.001f || vr_options.metres_per_unit > 0.2f)) {
+    std::fprintf(stderr,
+                 "[T2K-VR] Use a window; --vr-distance must be 0.25..10 metres and --vr-scale 0.001..0.2 "
+                 "metres/unit.\n");
+    return 1;
+  }
   if (!SDL_Init(headless ? 0 : (SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD))) {
     std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
     return 1;
@@ -421,6 +441,12 @@ int main(int argc, char** argv) {
   settings::Load((fs::path(userdata) / "settings.txt").string());
   volume::Init(fs::absolute(userdata), app);
   for (auto& [k, v] : sets) settings::Set(k, v);
+  if (vr_options.enabled) {
+    settings::Set("native", "0");
+    settings::Set("remaster", "1");
+    settings::Set("hud_corners", "0");
+    remaster::SetStereoCapture(true);
+  }
   t2k_menu::Install(from_launcher);
   for (auto& [k, v] : opts) host::SetOption(k, v);
   std::string err;
@@ -570,10 +596,41 @@ int main(int argc, char** argv) {
       SDL_DestroySurface(icon);
     }
   }
-  if (settings::Num("fullscreen", 1) != 0 && !winsize_given) SDL_SetWindowFullscreen(win, true);
+  if (settings::Num("fullscreen", 1) != 0 && !winsize_given && !vr_options.enabled)
+    SDL_SetWindowFullscreen(win, true);
   // SDL's GPU renderer (D3D12) for the CRT shaders; the default renderer if it isn't available (no CRT then).
-  SDL_Renderer* ren = crt::CreateRenderer(win);
-  if (ren && !crt::Init(ren)) std::fprintf(stderr, "crt: unavailable on renderer %s\n", SDL_GetRendererName(ren));
+#if defined(_WIN32)
+  if (vr_options.enabled)
+    SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, "1");
+  SDL_Renderer* ren = vr_options.enabled ? SDL_CreateRenderer(win, "direct3d11") : crt::CreateRenderer(win);
+#else
+  SDL_Renderer* ren = vr_options.enabled ? SDL_CreateRenderer(win, nullptr) : crt::CreateRenderer(win);
+#endif
+  if (!ren) {
+    std::fprintf(stderr, "renderer: %s\n", SDL_GetError());
+    host::Unload();
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 1;
+  }
+  if (!vr_options.enabled && !crt::Init(ren))
+    std::fprintf(stderr, "crt: unavailable on renderer %s\n", SDL_GetRendererName(ren));
+  std::unique_ptr<t2kvr::Presenter> vr;
+  if (vr_options.enabled) {
+    vr = std::make_unique<t2kvr::Presenter>();
+    if (!vr->Init(ren, vr_options, err)) {
+      std::fprintf(stderr, "[T2K-VR] %s\n", err.c_str());
+      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Tempest 2000 VR", err.c_str(), win);
+      vr.reset();
+      host::Unload();
+      SDL_DestroyRenderer(ren);
+      SDL_DestroyWindow(win);
+      SDL_Quit();
+      return 1;
+    }
+    if (!vr_options.preview)
+      novsync = true;
+  }
   SDL_HideCursor();
   SDL_SetRenderVSync(ren, novsync ? 0 : 1);
   SDL_Texture* tex = nullptr;
@@ -611,7 +668,18 @@ int main(int argc, char** argv) {
   static const bool pace_log = std::getenv("PACE_LOG") != nullptr;
   uint64_t pace_draw = 0;
   double pace_t = 0;
+  int vr_exit_code = 0;
   while (running) {
+    if (vr) {
+      bool quit = false;
+      if (!vr->Begin(quit, err)) {
+        std::fprintf(stderr, "[T2K-VR] %s\n", err.c_str());
+        vr_exit_code = 1;
+        break;
+      }
+      if (quit)
+        break;
+    }
     // Frame rate (setting frame_cap: 0 = the display's, 60 = at most 60 pictures a second - less work, e.g. the Steam
     // Deck at 90 Hz). Slots on a fixed 60 Hz grid; each picture goes to the first refresh after its slot (on 90 Hz:
     // one, then two refreshes - 60 on average, never sliding to 45). The picture is drawn for the time it is shown
@@ -630,7 +698,7 @@ int main(int argc, char** argv) {
     // the grid (period from the display, phase pulled 10% towards each measurement, k refreshes since the last one)
     // gives even steps; a measurement far off the grid restarts it (no vsync, a long stall, another display).
     uint64_t blend_now = now;
-    if (!novsync) {
+    if (!novsync && !vr) {
       static double grid = 0, period = 0;
       if (period == 0) {
         const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
@@ -649,6 +717,8 @@ int main(int argc, char** argv) {
     }
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+      if (vr && e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F9 && !e.key.repeat)
+        vr->Recenter();
       if (e.type == SDL_EVENT_QUIT) running = false;
       else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) SDL_HideCursor();   // no mouse use: keep it out of view
       else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) SDL_ShowCursor();
@@ -672,18 +742,28 @@ int main(int argc, char** argv) {
         menu::Toast(remaster::Enabled() ? "Remaster on" : "Remaster off (original picture)", now);
       } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11)
         set_fullscreen(!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN));
-      else pads::HandleEvent(e);   // controllers: every one open, see pads.h
+      else if (!vr || !vr->OwnsInputEvent(e))
+        pads::HandleEvent(e);   // XR is merged separately; keep the selected physical pad active.
     }
     pad = pads::Current();
+    SDL_Gamepad* xr_pad = vr ? vr->Gamepad() : nullptr;
     const bool* keys = SDL_GetKeyboardState(nullptr);
-    bool back = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
-    uint32_t held = controls::Held(pad);
+    bool back = (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK)) ||
+                (xr_pad && SDL_GetGamepadButton(xr_pad, SDL_GAMEPAD_BUTTON_BACK));
+    uint32_t held = controls::Held(pad) | controls::Held(xr_pad);
     uint32_t pressed = held & ~prev_held;
     prev_held = held;
     auto fn_pressed = [&](int f) { return controls::FnHeld(pressed, f); };
 
     if (menu::IsOpen()) {
       menu::Nav nav = menu::ReadNav(pad, keys);
+      if (xr_pad && xr_pad != pad) {
+        const auto xr_nav = menu::ReadNav(xr_pad, nullptr);
+        nav.up |= xr_nav.up; nav.down |= xr_nav.down;
+        nav.left |= xr_nav.left; nav.right |= xr_nav.right;
+        nav.ok |= xr_nav.ok; nav.back |= xr_nav.back;
+        nav.cancel |= xr_nav.cancel; nav.reset |= xr_nav.reset;
+      }
       for (int b = 0; b < controls::kButtonCount; ++b)
         if (pressed >> b & 1) { nav.new_button = b; break; }
       switch (menu::Update(nav, now)) {
@@ -752,14 +832,15 @@ int main(int argc, char** argv) {
 
     // Emulate as many frames as real time asks for (at most 4 to catch up).
     int todo = 0;
-    if (!menu::IsOpen()) {
+    if (!menu::IsOpen() && (!vr || vr->Focused())) {
       while (blend_now >= next && todo < 4) { next += uint64_t(frame_ns); ++todo; }   // (the blend's time: t stays in step)
       if (now > next + uint64_t(frame_ns * 8)) next = now;  // stalled: resync
-    }
+    } else if (vr && !vr->Focused())
+      next = now;
     // Original mode (setting native): every improvement off - the emulator's own picture, no remaster, no
     // run-ahead, no HUD layer, plain bilinear 4:3, no menu pacing. Controls (stick, remapping) stay.
-    const bool native = settings::Num("native", 0) != 0;
-    remaster::SetEnabled(!native && settings::Num("remaster", 1) != 0);
+    const bool native = !vr && settings::Num("native", 0) != 0;
+    remaster::SetEnabled(vr || (!native && settings::Num("remaster", 1) != 0));
     const int run_ahead =
         !native && t2k::LatencyMatters() ? std::clamp(int(settings::Num("run_ahead", 2)), 0, 4) : 0;
     {
@@ -783,7 +864,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < todo; ++i) {
       t2k::Pad tp;
       // In the game's menus pad B means back: kept away from the game (where any button confirms).
-      host::Input in = ReadPad(pad, t2k::MenuScreen() ? held & ~2u : held, keys, &tp);
+      host::Input in = ReadPad(pad, xr_pad, t2k::MenuScreen() ? held & ~2u : held, keys, &tp);
       if (t2k::MenuTick()) in.buttons |= 1u << host::B;
       // Test: --press in a window run too (RetroPad buttons, at the frame count; not the arcade / keypad names).
       for (auto& p : presses)
@@ -1079,6 +1160,11 @@ int main(int argc, char** argv) {
     else SDL_RenderTexture(ren, scene, nullptr, nullptr);
     if (menu::Shown()) menu::Draw(ren, ww, wh);
     menu::DrawToast(ren, ww, wh, now);
+    if (vr && !vr->Draw(scene, tex, fr.width, fr.height, scar_scene || remaster::StereoNeedsPanel(), err)) {
+      std::fprintf(stderr, "[T2K-VR] %s\n", err.c_str());
+      vr_exit_code = 1;
+      running = false;
+    }
     static int presents = 0;
     if (menu_test && presents++ == 0) menu::Open(menu_test == 2);
     if (winshots_f0 >= 0 && int(frame_count) >= winshots_f0) {   // --winshots: every present in a frame range
@@ -1117,9 +1203,10 @@ int main(int argc, char** argv) {
   eeprom.SaveIfChanged();
   host::Unload();
   if (audio) SDL_DestroyAudioStream(audio);
+  vr.reset();
   crt::Shutdown();
   SDL_DestroyRenderer(ren);
   SDL_DestroyWindow(win);
   SDL_Quit();
-  return 0;
+  return vr_exit_code;
 }

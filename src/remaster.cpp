@@ -14,6 +14,7 @@
 // We keep the integer maths up to the rotation (the exact shape) and project in float.
 #include "perf.h"
 #include "remaster.h"
+#include "stereo_draw.h"
 
 #include <algorithm>
 #include <cmath>
@@ -141,7 +142,12 @@ std::vector<uint32_t> g_shot_objs;                     // each piece's object (s
 std::vector<Dot> g_pup_glows;                         // power-up ring dots to glow (full-brightness colour)
 constexpr uint32_t kPupRing = 0x807624;   // pupring: the power-up climbing the web (4 rings, 8 apart in z)
 constexpr uint32_t kPupRez = 0x80768C;    // opupring: the ring collapsing onto a new power-up
-struct Rect { float x, y, w, h; uint32_t c; bool grow = true; };   // grow: a particle (remaster_particle_size)
+struct Rect {
+  float x, y, w, h;
+  uint32_t c;
+  bool grow = true;
+  float z = 0;
+};  // grow: a particle
 // stoat.gas texter, from drawmsg ($80DC2E / $80DC98: the big centre messages; at their huge zoom-in scales the
 // 'dash lattice'): camel rex once per character from a font sheet. in_buf: 0 text, 1 font (long sheet base, long
 // size h << 16 | w, then a long start pixel y << 16 | x per character from ASCII 32), 2/3 drop shadow, 4/5 scale
@@ -518,7 +524,10 @@ void CaptureStars() {
 // What is culled: the original screen (the GPU's bounds, as the verification tools expect) unless a wider view
 // is set: the part of the GPU screen space the window shows, any aspect ratio (SetWindow / SetView).
 struct View { bool set = false; double x0 = 0, y0 = 0, x1 = 0, y1 = 0; } g_view;
+bool g_stereo_capture = false;
 bool InView(double x, double y, double w, double h) {
+  if (g_stereo_capture)
+    return std::isfinite(x) && std::isfinite(y);
   if (!g_view.set) return x >= 0 && y >= 0 && x < w && y < h;
   return x >= g_view.x0 && y >= g_view.y0 && x < g_view.x1 && y < g_view.y1;
 }
@@ -927,8 +936,9 @@ void BuildWeb(const WebCall& w, std::vector<Tri>& out) {
     proj(f.x1, f.y1, zn, &nx1, &ny1);
     proj(f.x0, f.y0, zf, &fx0, &fy0);
     proj(f.x1, f.y1, zf, &fx1, &fy1);
-    out.push_back({{nx0, nx1, fx0}, {ny0, ny1, fy0}, {bright, bright, dim}});
-    out.push_back({{fx1, fx0, nx1}, {fy1, fy0, ny1}, {dim, dim, bright}});
+    out.push_back(
+        {{nx0, nx1, fx0}, {ny0, ny1, fy0}, {bright, bright, dim}, {float(zn), float(zn), float(zf)}});
+    out.push_back({{fx1, fx0, nx1}, {fy1, fy0, ny1}, {dim, dim, bright}, {float(zf), float(zf), float(zn)}});
   }
 }
 
@@ -951,7 +961,7 @@ void BuildStars(const StarCall& c, std::vector<Dot>& dots, std::vector<Line>& st
       if (!InView(sx, sy, 384, h)) { have = false; continue; }
       uint32_t col = CRY16ToRGB32[(st.colour & 0xFF00) | std::clamp(inten, 0, 255)] & 0xFFFFFF;
       // Warp: the original plots each point separately (a dotted dash per star), so dots, not joined streaks.
-      dots.push_back({float(sx), float(sy), col});
+      dots.push_back({float(sx), float(sy), col, 1.f, float(zi)});
       (void)streaks; (void)pc; (void)have;
       px = float(sx); py = float(sy); pc = col; have = true;
     }
@@ -970,6 +980,7 @@ void BuildSolid(const SolidCall& c, std::vector<Tri>& out) {
       double ry = double(s * Low16(x) + co * Low16(y)) * 256.0 + c.pos[1];
       t.x[k] = float(c.xcent + rx / z / 128.0);
       t.y[k] = float(c.ycent + ry / z / 128.0);
+      t.z[k] = float(z);
       t.c[k] = CRY16ToRGB32[(f.colour << 8) | f.inten[k]] & 0xFFFFFF;
     }
     out.push_back(t);
@@ -995,7 +1006,7 @@ void BuildPix(const PixCall& c, std::vector<Dot>& out) {
     // remaster_spawn_size (owner 2026-12-01: a little too small; its own setting, so other particles keep theirs).
     float grow = float(std::clamp(200.0 / z, 0.3, 1.0));
     out.push_back({float(x + 0.5), float(y + 0.5), CRY16ToRGB32[((c.in[3] & 0xFF) << 8) | i] & 0xFFFFFF,
-                   2.f * (2.f / 3.f) * grow * g_spawn_size});
+                   2.f * (2.f / 3.f) * grow * g_spawn_size, float(z)});
     return;
   }
   int count = c.in[0];
@@ -1017,8 +1028,9 @@ void BuildPix(const PixCall& c, std::vector<Dot>& out) {
     double sn = SinT(phase), cs = SinT(phase + 0x40);
     double x = x0 + sn * r / 256.0, y = y0 + cs * r / 256.0;
     if (!InView(x, y, 382, pal ? 278 : 238)) continue;
-    out.push_back({float(x + size * 0.5f), float(y + size * 0.5f), col, size});
-    if (pup && g_pup_glow > 0) g_pup_glows.push_back({float(x + size * 0.5f), float(y + size * 0.5f), glow_col, size});
+    out.push_back({float(x + size * 0.5f), float(y + size * 0.5f), col, size, float(z)});
+    if (pup && g_pup_glow > 0)
+      g_pup_glows.push_back({float(x + size * 0.5f), float(y + size * 0.5f), glow_col, size, float(z)});
   }
 }
 
@@ -1048,7 +1060,7 @@ void BuildRex(const RexCall& r, std::vector<Rect>& out) {
       if (!p) continue;
       double x = x0 + i * ix + j * jx, y = y0 + i * iy + j * jy;
       if (!InView(x, y, 384, 280)) continue;   // the GPU's a1 clip
-      out.push_back({float(x), float(y), w, h, CRY16ToRGB32[p] & 0xFFFFFF, grow});
+      out.push_back({float(x), float(y), w, h, CRY16ToRGB32[p] & 0xFFFFFF, grow, float(dstz)});
     }
 }
 
@@ -1094,6 +1106,8 @@ void BuildFline(const FlineCall& c, std::vector<Line>& out) {
       l.c0 = Rgb(c.col, i0);
       l.c1 = Rgb(c.col, i1);
       l.thick = false;
+      l.z0 = float(double(bz - dz) / 16384.0);
+      l.z1 = float(double(bz) / 16384.0);
       out.push_back(l);
     }
     x0 = x1, y0 = y1, i0 = i1, ok0 = ok1;
@@ -1190,7 +1204,7 @@ void BuildStarseg(const SegCall& c, std::vector<Dot>& out) {
       for (int k = 0; k < amp; ++k, sp += step) {
         double x = rad * SinT(sp) / 256.0 + cx, y = rad * SinT(sp + 0x40) / 256.0 + cy;
         if (!InView(x, y, 384, 240)) continue;
-        out.push_back({float(x + 0.5), float(y + 0.5), col, 1.f});
+        out.push_back({float(x + 0.5), float(y + 0.5), col, 1.f, float(ringz)});
       }
     }
   }
@@ -1215,7 +1229,9 @@ void BuildSphere(const SphereCall& c, std::vector<Rect>& out) {
       double px = x / zi / 128.0 + 191, py = y / zi / 128.0 + 119;
       if (!InView(px, py, 383, 239)) continue;
       int i = ((255 - ((int(zi) >> 4) & 255)) * (c.in[11] & 0xFFFF)) >> 8;
-      out.push_back({float(px), float(py), 1.f, 1.f, CRY16ToRGB32[((c.in[10] & 0xFF) << 8) | std::clamp(i, 0, 255)] & 0xFFFFFF, false});
+      out.push_back({float(px), float(py), 1.f, 1.f,
+                     CRY16ToRGB32[((c.in[10] & 0xFF) << 8) | std::clamp(i, 0, 255)] & 0xFFFFFF, false,
+                     float(zi)});
     }
   }
 }
@@ -1232,7 +1248,8 @@ void BuildVoo(const VooCall& c, std::vector<Dot>& out) {
     double sx = X / zi / 128.0 + 191, sy = Y / zi / 128.0 + 119;
     if (!InView(sx, sy, 382, 238)) continue;
     int i = 255 - ((int(zi) >> 2) & 255);
-    out.push_back({float(sx + 1), float(sy + 1), CRY16ToRGB32[((c.in[7] & 0xFF) << 8) | i] & 0xFFFFFF, 2.f});
+    out.push_back(
+        {float(sx + 1), float(sy + 1), CRY16ToRGB32[((c.in[7] & 0xFF) << 8) | i] & 0xFFFFFF, 2.f, float(zi)});
   }
 }
 
@@ -1271,6 +1288,8 @@ void BuildLines(const VecCall& c, std::vector<Line>& out) {
       l.c0 = Rgb(col, i0);
       l.c1 = Rgb(col, i1);
       l.thick = thick;
+      l.z0 = float(p0.z / 16384.0);
+      l.z1 = float(p1.z / 16384.0);
       out.push_back(l);
     }
   }
@@ -1708,6 +1727,12 @@ void SetInterpolate(bool on) { g_interp = on; }
 const std::vector<Line>& Lines() { return g_lines; }
 void SetOrigin(float x, float y) { g_ox = x; g_oy = y; }
 void SetEnabled(bool on) { g_enabled = on; }
+void SetStereoCapture(bool enabled) {
+  g_stereo_capture = enabled;
+}
+bool StereoNeedsPanel() {
+  return !g_m7_shown.empty() || !g_ripple_shown.empty();
+}
 void SetFeedback(bool on) { g_feedback = on; }
 void SetLineWidth(float w) { g_width = w; }
 bool g_hard_pixels = false;   // SetHardPixels: particles as the original's square pixels (inside the feedback)
@@ -2202,6 +2227,101 @@ void DrawLineList(SDL_Renderer* ren, const std::vector<Line>& lines, const SDL_F
 }
 
 void DrawLines(SDL_Renderer* ren, const SDL_FRect& dst, float sx, float sy) { DrawLineList(ren, g_lines, dst, sx, sy); }
+
+void DrawStereo(SDL_Renderer* ren, const stereo::View& view, SDL_Texture* overlay, unsigned fw, unsigned fh) {
+  const SDL_FRect viewport{0, 0, view.width, view.height};
+  auto colour = [](uint32_t c) {
+    return SDL_FColor{((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, 1};
+  };
+  std::vector<SDL_Vertex> triangles;
+  auto vertex = [&](float x, float y, float z, uint32_t c) {
+    return stereo::Vertex{view.CameraPoint(x, y, z), colour(c)};
+  };
+  auto flush = [&] {
+    if (!triangles.empty()) {
+      SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+      SDL_RenderGeometry(ren, nullptr, triangles.data(), int(triangles.size()), nullptr, 0);
+      triangles.clear();
+    }
+  };
+  auto tris = [&](const std::vector<Tri>& source) {
+    for (const Tri& t : source)
+      stereo::AppendTriangle(view, vertex(t.x[0], t.y[0], t.z[0], t.c[0]),
+                             vertex(t.x[1], t.y[1], t.z[1], t.c[1]), vertex(t.x[2], t.y[2], t.z[2], t.c[2]),
+                             triangles);
+    flush();
+  };
+  auto lines = [&](const std::vector<Line>& source, bool bolts = false) {
+    std::vector<Line> projected;
+    projected.reserve(source.size());
+    for (const Line& l : source) {
+      auto a = vertex(l.x0, l.y0, l.z0, l.c0), b = vertex(l.x1, l.y1, l.z1, l.c1);
+      bool visible = true;
+      for (int plane = 0; plane < 5; ++plane) {
+        float da = stereo::PlaneDistance(view, a.p, plane), db = stereo::PlaneDistance(view, b.p, plane);
+        if (da < 0 && db < 0) {
+          visible = false;
+          break;
+        }
+        if (da < 0)
+          a = stereo::Lerp(a, b, da / (da - db));
+        else if (db < 0)
+          b = stereo::Lerp(a, b, da / (da - db));
+      }
+      if (!visible)
+        continue;
+      Line p = l;
+      if (!view.Project(a.p, p.x0, p.y0) || !view.Project(b.p, p.x1, p.y1))
+        continue;
+      auto rgb = [](SDL_FColor c) {
+        return uint32_t(c.r * 255) << 16 | uint32_t(c.g * 255) << 8 | uint32_t(c.b * 255);
+      };
+      p.c0 = rgb(a.colour);
+      p.c1 = rgb(b.colour);
+      p.x0 -= g_ox;
+      p.x1 -= g_ox;
+      p.y0 -= g_oy;
+      p.y1 -= g_oy;
+      projected.push_back(p);
+    }
+    const float width = std::max(0.8f, g_width * view.width / ((view.right - view.left) * 128));
+    if (bolts && g_bolt_glow)
+      DrawLineList(ren, projected, viewport, 1, 1, width * 3, width, 0.4f, SDL_BLENDMODE_ADD);
+    DrawLineList(ren, projected, viewport, 1, 1, width, 1);
+  };
+  auto dots = [&](const std::vector<Dot>& source, float scale = 0) {
+    std::vector<Dot> projected;
+    projected.reserve(source.size());
+    for (const Dot& d : source) {
+      float x, y, ex, ey;
+      if (!view.Project(view.CameraPoint(d.x, d.y, d.z), x, y))
+        continue;
+      if (x < -32 || y < -32 || x > view.width + 32 || y > view.height + 32)
+        continue;
+      float size = d.size;
+      if (view.Project(view.CameraPoint(d.x + d.size, d.y, d.z), ex, ey))
+        size = std::max(0.5f, std::hypot(ex - x, ey - y));
+      projected.push_back({x - g_ox - 0.5f, y - g_oy - 0.5f, d.c, size});
+    }
+    DrawDots(ren, projected, viewport, 1, 1, scale);
+  };
+  tris(g_poly_tris);
+  dots(g_dots);
+  tris(g_tris);
+  lines(g_lines);
+  tris(g_solid_tris);
+  lines(g_bolt_lines, true);
+  for (const Rect& r : g_rex_rects) {
+    auto a = vertex(r.x, r.y, r.z, r.c), b = vertex(r.x + r.w, r.y, r.z, r.c);
+    auto c = vertex(r.x, r.y + r.h, r.z, r.c), d = vertex(r.x + r.w, r.y + r.h, r.z, r.c);
+    stereo::AppendTriangle(view, a, b, c, triangles);
+    stereo::AppendTriangle(view, b, d, c, triangles);
+  }
+  flush();
+  dots(g_pix_dots, g_particle);
+  // Uncaptured bitmap artwork and HUD keep their original alignment on a tracked plane.
+  stereo::DrawPanel(ren, overlay, view, {-g_ox, -g_oy, float(fw), float(fh)});
+}
 
 }  // namespace remaster
 
